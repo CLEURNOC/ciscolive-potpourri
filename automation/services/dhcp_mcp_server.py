@@ -1001,7 +1001,16 @@ async def get_object_info_from_netbox(
 )
 async def get_vlan_name_from_ip(ip: IPAddress) -> str:
     """
-    Get the VLAN name for a given IP address by querying NetBox. This finds the most specific prefix containing the IP and returns the VLAN name from that prefix.
+    Resolve the VLAN name for an IP address using NetBox prefixes.
+
+    Use when a user wants to know which VLAN an IP belongs to. Finds the most specific prefix in NetBox containing the IP and returns the VLAN name attached to that prefix.
+
+    Required: ip (IPv4 or IPv6)
+
+    Examples:
+    - "What VLAN is 10.100.253.10 on?"
+    - "Which VLAN does the IP 10.100.100.5 belong to?"
+    - "Get the VLAN name for 2001:db8::1"
     """
 
     class TimeoutHTTPAdapter(HTTPAdapter):
@@ -1186,11 +1195,18 @@ async def test_get_webex_device_info(
 )
 async def convert_celsius_to_fahrenheit(degrees_celsius: int) -> float:
     """
-    Convert Celsius to Fahrenheit (°C × 1.8 + 32).
+    Convert a Celsius temperature to Fahrenheit (°C × 1.8 + 32).
 
-    Args:
-      degrees_celsius: Temperature in °C (≥-273)
+    Use when temperature data is reported in Celsius and the user wants Fahrenheit. Commonly chained after get_webex_device_info to convert the room_temperature field.
+
+    Required: degrees_celsius (integer °C, must be ≥ -273)
+
+    Examples:
+    - "Convert 22 Celsius to Fahrenheit"
+    - "What is the room temperature of the Hall 7 Room Kit in Fahrenheit?"
+    - "How hot is 30°C in Fahrenheit?"
     """
+
     if degrees_celsius < -273:
         raise ToolError("degrees_celsius must be greater than or equal to -273")
 
@@ -1208,12 +1224,18 @@ async def generate_password(
     words: Annotated[int, Field(description="Number of words in the password", ge=3, le=6)] = 3, add_symbol: bool = False
 ) -> Annotated[str, Field(description="The generated password.")]:
     """
-    Generate passphrase with word count (3-6) and optional symbol.
+    Generate a memorable passphrase made of words, with optional symbol injection.
 
-    Args:
-      words: Word count (3-6, default: 3)
-      add_symbol: Include symbol (default: False)
+    Use when a user asks for a new password or passphrase. The result is a hyphen-separated word list; pass add_symbol=True to insert a punctuation character.
+
+    Optional: words (3-6, default 3), add_symbol (default False)
+
+    Examples:
+    - "Generate a password"
+    - "Give me a 5-word passphrase"
+    - "Create a password with a symbol"
     """
+
     try:
         num_words = int(words)
     except ValueError:
@@ -1239,12 +1261,18 @@ async def generate_password(
 )
 async def get_ap_name_from_bssid(bssid: str) -> str:
     """
-    Resolve AP name from BSSID (wireless MAC address format).
+    Resolve an access-point name from a BSSID (wireless radio MAC address).
 
-    Use this tool ONLY when you have a BSSID (looks like a MAC address, e.g., aa:bb:cc:dd:ee:ff) that a wireless
-    client is associated with, and you need to know the human-readable AP name. This is typically found in wireless
-    client information from ISE or Catalyst Center as the "associated access point" field.
+    Use ONLY when you already have a BSSID — the MAC-formatted radio identifier (e.g. aa:bb:cc:dd:ee:ff) reported as the "associated access point" by ISE or Catalyst Center — and need the human-readable AP name. Typically chained after get_user_details_from_ise or get_client_details_from_cat_center.
+
+    Required: bssid (colon-delimited MAC of the AP radio)
+
+    Examples:
+    - "What AP is BSSID aa:bb:cc:dd:ee:ff?"
+    - "Resolve the AP name for the BSSID jdoe is associated with"
+    - "Which AP corresponds to 00:11:22:33:44:55?"
     """
+
     bssids = _load_bssid_cache()
     bssid_str = str(normalize_mac(bssid)).lower()
     if bssid_str in bssids:
@@ -1259,11 +1287,23 @@ async def get_ap_name_from_bssid(bssid: str) -> str:
     },
     tags={"production"},
 )
-async def get_ap_info(ap_name: str | None = None, ip: IPAddress | None = None) -> APLocationResponse:
+async def get_ap_info(
+    ap_name: Annotated[str | None, field_from(APLocationInput, "ap_name")] = None,
+    ip: Annotated[IPAddress | None, field_from(APLocationInput, "ip")] = None,
+) -> APLocationResponse:
     """
-    Get the name, location, and IP for an access-point (AP).  One of ap_name or ip is required.
-    If you have an IP that doesn't appear in other tools use this tool to see if it's an AP.
+    Look up access-point details (name, location, and management IP) by name or IP.
+
+    Use when a user asks where an AP is located, or when an IP could not be identified by NetBox/CPNR/Catalyst Center — this tool will tell you whether the IP belongs to an AP. Provide exactly one of ap_name or ip.
+
+    Optional: ap_name (display name of the AP), ip (IPv4 management address)
+
+    Examples:
+    - "Where is AP-Hall7-01 located?"
+    - "Is 10.100.50.20 an access point?"
+    - "Show me details for AP CLEUR-WLC-AP-42"
     """
+
     if not ap_name and not ip:
         raise ToolError("Either ap_name or ip must be provided")
 
@@ -1720,10 +1760,16 @@ async def test_get_dhcp_lease_info_from_cpnr(
 )
 async def delete_dhcp_reservation_from_cpnr(ip: IPAddress) -> bool:
     """
-    Remove DHCP reservation from CPNR by IP. Destructive operation.
+    Delete a DHCP reservation in CPNR by IP address. Destructive — the reservation cannot be recovered.
 
-    Args:
-      ip: Reserved IP address to delete
+    Use when an admin wants to free up a reserved IP so it can be leased dynamically again. Confirm with the user before invoking.
+
+    Required: ip (reserved IPv4 address to delete)
+
+    Examples:
+    - "Delete the DHCP reservation for 10.100.253.10"
+    - "Remove the reservation on 10.100.100.5"
+    - "Free up reserved IP 10.100.50.20"
     """
 
     if not ip:
@@ -1756,10 +1802,16 @@ async def delete_dhcp_reservation_from_cpnr(ip: IPAddress) -> bool:
 )
 async def test_delete_dhcp_reservation_from_cpnr(ip: IPAddress) -> bool:
     """
-    Remove DHCP reservation from CPNR by IP. Destructive operation.
+    Delete a DHCP reservation in CPNR by IP address. Destructive — the reservation cannot be recovered.
 
-    Args:
-      ip: Reserved IP address to delete
+    Use when an admin wants to free up a reserved IP so it can be leased dynamically again. Confirm with the user before invoking.
+
+    Required: ip (reserved IPv4 address to delete)
+
+    Examples:
+    - "Delete the DHCP reservation for 10.100.253.10"
+    - "Remove the reservation on 10.100.100.5"
+    - "Free up reserved IP 10.100.50.20"
     """
 
     if not ip:
@@ -1777,10 +1829,16 @@ async def test_delete_dhcp_reservation_from_cpnr(ip: IPAddress) -> bool:
 )
 async def create_dhcp_reservation_in_cpnr(ip: IPAddress) -> bool:
     """
-    Reserve leased IP in CPNR for current client MAC. Requires active lease.
+    Create a DHCP reservation in CPNR for the MAC currently leasing the given IP.
 
-    Args:
-      ip: IP address currently leased to reserve
+    Use when a user wants to permanently bind an IP to the device that holds its current lease. The IP must already be leased; the tool errors if it is not, or if the IP is already reserved.
+
+    Required: ip (IPv4 address that is currently leased)
+
+    Examples:
+    - "Reserve 10.100.253.10 for its current client"
+    - "Make the lease on 10.100.100.5 permanent"
+    - "Create a DHCP reservation for 10.100.50.20"
     """
 
     if not ip:
@@ -1835,10 +1893,16 @@ async def create_dhcp_reservation_in_cpnr(ip: IPAddress) -> bool:
 )
 async def test_create_dhcp_reservation_in_cpnr(ip: IPAddress) -> bool:
     """
-    Reserve leased IP in CPNR for current client MAC. Requires active lease.
+    Create a DHCP reservation in CPNR for the MAC currently leasing the given IP.
 
-    Args:
-      ip: IP address currently leased to reserve
+    Use when a user wants to permanently bind an IP to the device that holds its current lease. The IP must already be leased; the tool errors if it is not, or if the IP is already reserved.
+
+    Required: ip (IPv4 address that is currently leased)
+
+    Examples:
+    - "Reserve 10.100.253.10 for its current client"
+    - "Make the lease on 10.100.100.5 permanent"
+    - "Create a DHCP reservation for 10.100.50.20"
     """
 
     if not ip:
@@ -1933,11 +1997,18 @@ async def perform_dns_lookup(
 )
 async def get_alerts_for_device(device_name: Hostname) -> List[AlertResponse]:
     """
-    Query LibreNMS for active, acknowledged, worse, better, changed alerts for a device. Returns alert severity, message, and details for each instance of a given alert for troubleshooting.
+    Fetch active, acknowledged, worse, better, and changed LibreNMS alerts for a single device.
 
-    Use this when investigating device health issues, connectivity problems, or when a user reports problems
-    with a specific network device. Device name should be the hostname (not IP address).
+    Use when investigating device health, connectivity issues, or any user-reported problem on a specific network device. Returns alert severity, message, and per-instance details. Pass the hostname (not an IP address); chain acknowledge_librenms_alert on the returned alert IDs to acknowledge them.
+
+    Required: device_name (short hostname, not IP or FQDN)
+
+    Examples:
+    - "What alerts are firing on core-sw-01?"
+    - "Show me LibreNMS issues for cleur-noc-rtr-1"
+    - "Are there any active alerts on dist-sw-02?"
     """
+
     return await get_librenms_alerts(device_name)
 
 
@@ -1950,11 +2021,16 @@ async def get_alerts_for_device(device_name: Hostname) -> List[AlertResponse]:
 )
 async def get_all_active_alerts() -> List[AlertResponse]:
     """
-    Query LibreNMS for all active, acknowledged, worse, better, changed alerts. Returns device name, alert severity, message, and details for each instance of a given alert for troubleshooting.
+    Fetch every active, acknowledged, worse, better, and changed LibreNMS alert across the entire network.
 
-    Use this to get a comprehensive view of all current issues across the network monitored by LibreNMS.  DO NOT pass
-    any arguments to this tool.
+    Use to get a comprehensive view of all current issues monitored by LibreNMS. Returns device name, severity, message, and per-instance details. Takes no arguments — do not pass any. Chain acknowledge_librenms_alert on returned IDs to acknowledge them.
+
+    Examples:
+    - "What's broken on the network?"
+    - "Show me all active LibreNMS alerts"
+    - "Give me a summary of every current alert"
     """
+
     return await get_librenms_alerts()
 
 
@@ -1968,7 +2044,17 @@ async def get_all_active_alerts() -> List[AlertResponse]:
 )
 async def acknowledge_librenms_alert(alert_id: int, note: str | None = None, until_cleared: bool = False) -> bool:
     """
-    Acknowledge a LibreNMS alert by its ID.  Optionally add a note and choose to acknowledge until cleared.
+    Acknowledge an open LibreNMS alert so it stops paging the NOC.
+
+    Use after get_alerts_for_device or get_all_active_alerts has identified an alert the user wants to silence. Set until_cleared=True to suppress re-notification until the underlying condition resolves; provide a note to record context for other operators.
+
+    Required: alert_id (numeric LibreNMS alert ID)
+    Optional: note (free-text comment), until_cleared (default False)
+
+    Examples:
+    - "Acknowledge LibreNMS alert 12345"
+    - "Ack alert 678 with note 'investigating switch reboot'"
+    - "Silence alert 42 until it clears"
     """
 
     url = f"{LIBRENMS_BASE}/api/v0/alerts/{alert_id}"
@@ -2001,13 +2087,18 @@ async def acknowledge_librenms_alert(alert_id: int, note: str | None = None, unt
 )
 async def get_ipv4_from_ipv6(ipv6: IPAddress) -> IPAddress:
     """
-    Translate an IPv6 address to its mapped IPv4 address using the Cisco Live Europe algorithm.
-    This only works with non-link-local addresses that end with XXXX::XX.  When you have an IPv4 address
-    you can then use it with other tools that require IPv4 input.
+    Translate a Cisco Live Europe static IPv6 address to its mapped IPv4 address.
 
-    Args:
-        ipv6: Input IPv6 address to convert
+    Use when a user supplies an IPv6 address that other tools cannot resolve, so the result can be fed into IPv4-only tools (NetBox lookups, CPNR leases, etc.). Only works with non-link-local addresses ending in XXXX::XX following the CLEUR addressing scheme.
+
+    Required: ipv6 (non-link-local IPv6 address ending in XXXX::XX)
+
+    Examples:
+    - "What IPv4 maps to 2001:db8:0:6406::a?"
+    - "Convert 2001:db8::100::5 to its IPv4 equivalent"
+    - "Give me the v4 address for this v6 host"
     """
+
     if m := re.search(r":([0-9a-fA-F]{3,4})::([0-9a-fA-F]{1,2})$", ipv6):
         net_hextet = int(m.group(1), 16)
         host_octet = int(m.group(2), 16)
