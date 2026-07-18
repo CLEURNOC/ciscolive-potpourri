@@ -774,7 +774,7 @@ def _allowed_alert_key(key: str, val: str | None) -> bool:
             or "prev" in ikey
             or "limit" in ikey
             or "perc" in ikey
-            or "alias"
+            or "alias" in ikey
             or "rate" in ikey
             or "speed" in ikey
             or "descr" in ikey
