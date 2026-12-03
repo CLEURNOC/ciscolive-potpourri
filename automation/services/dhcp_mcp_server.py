@@ -2201,6 +2201,8 @@ async def get_device_details_from_tool(
         logger.exception("Unable to get device details from Tool")
         raise ToolError("Device inventory lookup failed.") from e
 
+    raise ToolError("No device found matching the supplied identifier.")
+
 
 @server_mcp.tool(
     annotations={
