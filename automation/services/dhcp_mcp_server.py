@@ -32,9 +32,8 @@ import os
 import re
 from datetime import datetime, timedelta
 from enum import StrEnum
+from ipaddress import ip_address
 from pathlib import Path
-from shlex import split
-from subprocess import run
 from typing import Annotated, Any, Dict, List, Tuple
 
 import dns.asyncresolver
@@ -45,12 +44,10 @@ import requests
 import xmltodict
 import yaml
 from fastmcp import FastMCP, Context
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import McpError, ToolError
 from fastmcp.server.dependencies import get_http_headers
 from fastmcp.server.middleware import Middleware, MiddlewareContext
-from mcp.shared.exceptions import McpError
-from mcp.types import ErrorData
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 from pydantic.fields import FieldInfo
 from requests.adapters import HTTPAdapter
 from sparker import Sparker  # type: ignore
@@ -61,18 +58,18 @@ class HttpMiddleware(Middleware):
         headers = get_http_headers(include={"authorization", "user-agent", "x-forwarded-for"})
         auth = headers.get("authorization")
         if not auth or not auth.startswith("Bearer "):
-            raise McpError(ErrorData(message="Unauthorized: Missing or invalid Authorization header", code=-31002))
+            raise McpError(code=-31002, message="Unauthorized: Missing or invalid Authorization header")
 
         token = auth.split(" ", 1)[1]
         try:
             with open("./.dhcp_mcp_auth.json", "r") as f:
                 auth_data = json.load(f)
-        except Exception:
+        except Exception as exc:
             logger.exception("Failed to load MCP auth data")
-            raise McpError(ErrorData(message="Unauthorized: Unable to load auth data", code=-31002))
+            raise McpError(code=-31002, message="Unauthorized: Unable to load auth data") from exc
 
         if token not in auth_data.get("tokens", {}):
-            raise McpError(ErrorData(message="Unauthorized: Invalid token", code=-31002))
+            raise McpError(code=-31002, message="Unauthorized: Invalid token")
 
         username = auth_data["tokens"][token].get("username", "unknown")
         user_agent = headers.get("user-agent", "unknown")
@@ -83,7 +80,7 @@ class HttpMiddleware(Middleware):
             else:
                 await context.fastmcp_context.set_state("is_admin", False)
 
-        audit_logger.info(f"User '{username}' made request '{context.message}' from IP '{x_forwarded_for}' with User-Agent '{user_agent}'")
+        audit_logger.info("Authenticated MCP request from '%s' at '%s' (User-Agent: '%s')", username, x_forwarded_for, user_agent)
 
         return await call_next(context)
 
@@ -186,15 +183,36 @@ def field_from(model: type[BaseModel], name: str) -> FieldInfo:
     return model.model_fields[name]
 
 
+def _create_netbox_session() -> requests.Session:
+    class TimeoutHTTPAdapter(HTTPAdapter):
+        def __init__(self, timeout=REST_TIMEOUT, *args, **kwargs):
+            self.timeout = timeout
+            super().__init__(*args, **kwargs)
+
+        def send(self, request, **kwargs):
+            kwargs["timeout"] = kwargs.get("timeout") or self.timeout
+            return super().send(request, **kwargs)
+
+    session = requests.Session()
+    session.verify = tls_verify
+    adapter = TimeoutHTTPAdapter(timeout=REST_TIMEOUT)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
 # TYPES
 
-LINT_REG = r"[\da-z-]{1,15}"
-IPV4_REG = r"(\d{1,3}.){3}\d{1,3}"
-IPV6_REG = r"[\da-fA-F:]{3,39}" + f"(%{LINT_REG})?"
-IP_REG = rf"^({IPV4_REG}|{IPV6_REG})(/\d+)?$"
 HOSTNAME_REG = r"[a-zA-Z\d.-]{1,64}"
 HOST_REG = rf"^{HOSTNAME_REG}$"
-DOMAIN_REG = rf"{IPV4_REG}|\[{IPV6_REG}\]|{HOSTNAME_REG}"
+
+
+def _validate_ip_address(value: str) -> str:
+    try:
+        ip_address(value)
+    except ValueError as exc:
+        raise ValueError("Must be a valid IPv4 or IPv6 host address") from exc
+    return value
 
 
 class InputTypeEnum(StrEnum):
@@ -212,9 +230,10 @@ class AlertStateEnum(StrEnum):
     changed = "changed"
 
 
-class NetBoxTypeEnum(StrEnum):
-    device = "device"
-    vm = "VM"
+class NetBoxResourceEnum(StrEnum):
+    dcim_devices = "dcim.devices"
+    ipam_ip_addresses = "ipam.ip_addresses"
+    virtualization_virtual_machines = "virtualization.virtual_machines"
 
 
 MACAddress = Annotated[
@@ -236,16 +255,22 @@ Hostname = Annotated[
 
 IPAddress = Annotated[
     str,
-    Field(
-        pattern=re.compile(IP_REG),
-        description="An IPv4 or IPv6 host address.",
-    ),
+    AfterValidator(_validate_ip_address),
+    Field(description="A valid IPv4 or IPv6 host address."),
 ]
 
 
-class NetBoxInput(BaseModel, extra="forbid"):
-    ip: IPAddress | None = Field(None, description="IPv4 or IPv6 address to look up in NetBox.", examples=["10.100.253.10"])
-    hostname: Hostname | None = Field(None, description="Hostname (not FQDN) to look up in NetBox.", examples=["core-sw-01"])
+class NetBoxQueryInput(BaseModel, extra="forbid"):
+    search: str | None = Field(
+        None,
+        description="What to find in NetBox, in the user's own words.",
+        examples=["DNS servers", "core-sw-01", "10.100.253.10"],
+    )
+    filters: dict[str, str | int | float | bool] | None = Field(
+        None,
+        description="Optional NetBox filters, applied to all searched record types.",
+    )
+    limit: int = Field(100, ge=1, le=500, description="Maximum number of results to return (1-500).")
 
 
 class WebexInfoInput(BaseModel, extra="forbid"):
@@ -303,12 +328,12 @@ class GitHubIssueInput(BaseModel, extra="forbid"):
     )
 
 
-class NetBoxResponse(BaseModel, extra="forbid"):
-    name: str = Field(..., description="The name of the object in NetBox.")
-    type: NetBoxTypeEnum = Field(..., description="The type of the NetBox object.")
-    ip: IPAddress | None = Field(None, description="The primary IP address of the object, if available.")
-    responsible_people: list[str] | None = Field(None, description="List of people responsible for the object.")
-    usage_notes: str | None = Field(None, description="Any usage notes associated with the object.")
+class NetBoxQueryResponse(BaseModel, extra="forbid"):
+    resources: list[NetBoxResourceEnum]
+    returned: int
+    limit: int
+    truncated: bool
+    results: list[dict[str, Any]]
 
 
 class WebexInfoResponse(BaseModel, extra="forbid"):
@@ -497,7 +522,7 @@ def parse_relay_info(outd: Dict[str, str]) -> Dict[str, str]:
 
 async def get_request_from_cat_center(
     curl: str, cheaders: Dict[str, str], params: Dict[str, str], client: str, dnac: str
-) -> Tuple[Dict[str, str] | None]:
+) -> Tuple[Any, httpx.Response | None]:
     try:
         async with httpx.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as hclient:
             response = await hclient.get(curl, headers=cheaders, params=params)
@@ -523,15 +548,15 @@ async def get_token_from_cat_center(dnac: str) -> str | None:
 
     j = response.json()
     if "Token" not in j:
-        logger.warning("Failed to get a Token element from Catalyst Center %s: %s" % (dnac, response.text))
+        logger.warning("Catalyst Center %s authentication response did not contain a token", dnac)
         return None
 
     return j["Token"]
 
 
-def process_cat_center_user(j: Dict[str, str], response: object, dnac: str) -> Dict[str, str] | None:
+def process_cat_center_user(j: Dict[str, str], dnac: str) -> Dict[str, str] | None:
     if len(j) == 0 or "userDetails" not in j[0]:
-        logger.warning("Got an unknown response from Catalyst Center %s: '%s'" % (dnac, response.text))
+        logger.warning("Catalyst Center %s returned an unexpected client response", dnac)
         return None
 
     if len(j[0]["userDetails"].keys()) == 0:
@@ -542,7 +567,7 @@ def process_cat_center_user(j: Dict[str, str], response: object, dnac: str) -> D
 
 def process_cat_center_mac(j: Dict[str, str], dnac: str) -> Dict[str, str] | None:
     if "detail" not in j:
-        logger.warning("Got an unknown response from Catalyst Center %s: '%s'" % (dnac, str(j)))
+        logger.warning("Catalyst Center %s returned an unexpected MAC response", dnac)
         return None
 
     if "errorCode" in j["detail"] or len(j["detail"].keys()) == 0:
@@ -630,13 +655,14 @@ async def check_for_reservation(input: CPNRReservationInput | dict) -> CPNRReser
         async with httpx.AsyncClient(verify=False, timeout=REST_TIMEOUT) as client:
             response = await client.get(url, auth=BASIC_AUTH, params=params, headers=CNR_HEADERS)
             response.raise_for_status()
+    except httpx.HTTPStatusError as he:
+        if he.response.status_code == 404:
+            return None
+        logger.exception("CPNR reservation lookup failed for %s", input.ip or input.mac)
+        raise ToolError(f"CPNR reservation lookup failed with HTTP {he.response.status_code}") from he
     except httpx.HTTPError as he:
-        if he.response.status_code != 404:
-            logger.exception(f"Did not get a good response from CPNR for reservation {input.ip or input.mac}: {he}")
-        return None
-    except Exception as e:
-        logger.exception(f"Did not get a good response from CPNR for reservation {input.ip or input.mac}: {e}")
-        return None
+        logger.exception("Unable to reach CPNR while looking up reservation for %s", input.ip or input.mac)
+        raise ToolError("Unable to reach CPNR while looking up the reservation.") from he
 
     rsvp = response.json()
     # Extract MAC address from lookupKey (last 6 octets)
@@ -646,7 +672,7 @@ async def check_for_reservation(input: CPNRReservationInput | dict) -> CPNRReser
     return CPNRReservationResponse(mac=mac_value, scope=scope_value)
 
 
-async def _get_dhcp_lease_info_from_cpnr(input: CPNRLeaseInput | dict) -> CPNRLeaseResponse | None:
+async def _get_dhcp_lease_info_from_cpnr(input: CPNRLeaseInput | dict) -> list[CPNRLeaseResponse] | None:
     """
     Get a list of DHCP leases with hostname of the client, MAC address of the client, scope for the lease, state of the lease,
     DHCP relay information (switch, VLAN, and port), and whether the lease is reserved for a given MAC address
@@ -681,13 +707,14 @@ async def _get_dhcp_lease_info_from_cpnr(input: CPNRLeaseInput | dict) -> CPNRLe
         async with httpx.AsyncClient(verify=False, timeout=REST_TIMEOUT) as client:
             response = await client.get(url, auth=BASIC_AUTH, headers=CNR_HEADERS, params=params)
             response.raise_for_status()
+    except httpx.HTTPStatusError as he:
+        if he.response.status_code == 404:
+            return None
+        logger.exception("CPNR lease lookup failed for %s", client_id)
+        raise ToolError(f"CPNR lease lookup failed with HTTP {he.response.status_code}") from he
     except httpx.HTTPError as he:
-        if he.response.status_code != 404:
-            logger.exception(f"Did not get a good response from CPNR for client {client_id}: {he}")
-        return None
-    except Exception as e:
-        logger.exception(f"Did not get a good response from CPNR for client {client_id}: {e}")
-        return None
+        logger.exception("Unable to reach CPNR while looking up lease for %s", client_id)
+        raise ToolError("Unable to reach CPNR while looking up the lease.") from he
 
     data = response.json()
     leases_data = data if input.mac else [data]
@@ -808,7 +835,10 @@ async def get_librenms_alerts(device_name: Hostname | None = None) -> List[Alert
 
             for alert in data.get("alerts", []):
                 hostname = alert.get("hostname")
-                if device_name and (hostname == device_name or hostname == f"{device_name}.{DNS_DOMAIN}"):
+                if device_name:
+                    if hostname not in (device_name, f"{device_name}.{DNS_DOMAIN}"):
+                        continue
+
                     if hostname not in alertlogs:
                         response = await client.get(
                             f"{LIBRENMS_BASE}/api/v0/logs/alertlog/{hostname}", params={"sortorder": "DESC"}, headers=headers
@@ -849,13 +879,13 @@ async def get_librenms_alerts(device_name: Hostname | None = None) -> List[Alert
             logger.exception("HTTP error getting alerts for device %s from LibreNMS", device_name)
         else:
             logger.exception("HTTP error getting alerts from LibreNMS")
-        raise ToolError(f"HTTP error {he.response.status_code}: {he.response.text}")
+        raise ToolError(f"LibreNMS request failed with HTTP {he.response.status_code}.") from he
     except Exception as e:
         if device_name:
             logger.exception("Unable to get alerts for device %s from LibreNMS", device_name)
         else:
             logger.exception("Unable to get alerts from LibreNMS")
-        raise ToolError(e)
+        raise ToolError("LibreNMS request failed.") from e
 
     return alerts
 
@@ -865,137 +895,105 @@ async def get_librenms_alerts(device_name: Hostname | None = None) -> List[Alert
 
 @server_mcp.tool(
     annotations={
-        "title": "Get Objects from NetBox",
+        "title": "Query NetBox",
         "readOnlyHint": True,
+        "openWorldHint": True,
     }
 )
-async def get_object_info_from_netbox(
-    ip: Annotated[IPAddress | None, field_from(NetBoxInput, "ip")] = None,
-    hostname: Annotated[Hostname | None, field_from(NetBoxInput, "hostname")] = None,
-) -> List[NetBoxResponse]:
+async def query_netbox(
+    search: Annotated[str | None, field_from(NetBoxQueryInput, "search")] = None,
+    filters: Annotated[dict[str, str | int | float | bool] | None, field_from(NetBoxQueryInput, "filters")] = None,
+    limit: Annotated[int, field_from(NetBoxQueryInput, "limit")] = 100,
+) -> NetBoxQueryResponse:
     """
-    Look up a device or VM in NetBox by IP address or hostname.
+    Find matching devices, IP addresses, and virtual machines in NetBox.
+    Results include tags and custom fields.
 
-    Use when you need to identify a device or VM, find its contacts, or read usage notes. Provide exactly one of ip or hostname.
-
-    Optional: ip (IPv4 or IPv6), hostname (short name, not FQDN)
-
-    Examples:
-    - "What device is at 10.100.253.10?"
-    - "Who owns the VM named core-sw-01?"
-    - "Show me the NetBox info for 10.100.100.5"
+    Example prompts:
+    - "Show me DNS servers"
+    - "What is using IP address 10.1.1.1?"
+    - "Find devices tagged for the wireless network"
     """
 
-    class TimeoutHTTPAdapter(HTTPAdapter):
-        def __init__(self, timeout=REST_TIMEOUT, *args, **kwargs):
-            self.timeout = timeout
-            super().__init__(*args, **kwargs)
+    if limit < 1 or limit > 500:
+        raise ToolError("limit must be between 1 and 500")
 
-        def send(self, request, **kwargs):
-            kwargs["timeout"] = kwargs.get("timeout") or self.timeout
-            return super().send(request, **kwargs)
+    query_filters = dict(filters or {})
+    filter_search = query_filters.pop("q", None)
+    if search is not None:
+        search = search.strip()
+    if filter_search is not None:
+        if not isinstance(filter_search, str) or not filter_search.strip():
+            raise ToolError("The q filter must be a non-empty string")
+        filter_search = filter_search.strip()
+        if search and search != filter_search:
+            raise ToolError("Provide one search value, either in search or filters.")
+        search = search or filter_search
+    if "limit" in query_filters:
+        raise ToolError("Use the limit parameter instead of a limit filter")
+    if search is not None:
+        if not search:
+            raise ToolError("search must not be empty")
+        query_filters["q"] = search
 
-    session = requests.Session()
-    session.verify = tls_verify
-    adapter = TimeoutHTTPAdapter(timeout=REST_TIMEOUT)
-    session.mount("http://", adapter)
-    session.mount("https://", adapter)
+    if not search and not query_filters:
+        raise ToolError("Provide a search term or at least one NetBox filter")
 
-    pnb = pynetbox.api(NETBOX_SERVER, NETBOX_API_TOKEN)
-    pnb.http_session = session
+    if not NETBOX_SERVER or not NETBOX_API_TOKEN:
+        raise ToolError("NetBox server and API token must be configured")
 
-    try:
-        # Determine query type
-        # Ensure only one of ip or hostname is specified
-        if ip and hostname:
-            raise ValueError("Only one of 'ip' or 'hostname' may be specified.")
-        if ip:
-            ip = str(ip)
-            name = None
-        elif hostname:
-            name = str(hostname)
-            ip = None
-        else:
-            raise ValueError("Invalid input. Either 'ip' or 'hostname' property must be specified.")
-
-        # Query by hostname
-        if name:
-            responses = []
-            # Search devices by hostname (case-insensitive)
-            devs = list(pnb.dcim.devices.filter(name__ic=name))
-            for dev in devs:
-                responses.append(
-                    NetBoxResponse(
-                        name=dev.name,
-                        type=NetBoxTypeEnum.device,
-                        ip=str(dev.primary_ip4) if dev.primary_ip4 else None,
-                        responsible_people=None,
-                        usage_notes=None,
-                    )
-                )
-            # If no devices, search VMs by hostname
-            if not responses:
-                vms = list(pnb.virtualization.virtual_machines.filter(name__ic=name))
-                for vm in vms:
-                    responses.append(
-                        NetBoxResponse(
-                            name=vm.name,
-                            type=NetBoxTypeEnum.vm,
-                            ip=str(vm.primary_ip4) if vm.primary_ip4 else None,
-                            responsible_people=vm.custom_fields.get("Contact", "").split(",") if vm.custom_fields.get("Contact") else None,
-                            usage_notes=vm.custom_fields.get("Notes") if vm.custom_fields.get("Notes") else None,
-                        )
-                    )
-            if responses:
-                return responses
-            raise ValueError(f"No objects found in NetBox matching hostname {name}")
-
-        # Query by IP address
-        if ip:
-            ipa = None
-            # Try common subnet sizes for IP lookup (NetBox requires prefix)
-            if "/" not in ip:
-                for prefix in ("32", "31", "24", "128", "64", "16"):
-                    ipa = pnb.ipam.ip_addresses.get(address=f"{ip}/{prefix}")
-                    if ipa:
+    def query_sync() -> NetBoxQueryResponse:
+        session = _create_netbox_session()
+        try:
+            pnb = pynetbox.api(NETBOX_SERVER, NETBOX_API_TOKEN)
+            pnb.http_session = session
+            records_by_resource: dict[NetBoxResourceEnum, list[dict[str, Any]]] = {}
+            for resource in NetBoxResourceEnum:
+                app_name, endpoint_name = resource.value.split(".", maxsplit=1)
+                endpoint = getattr(getattr(pnb, app_name), endpoint_name)
+                resource_records = []
+                for record in endpoint.filter(limit=limit + 1, **query_filters):
+                    serialized = record.serialize()
+                    serialized.setdefault("tags", [])
+                    serialized.setdefault("custom_fields", {})
+                    resource_records.append({"resource": resource.value, "record": serialized})
+                    if len(resource_records) > limit:
                         break
-            else:
-                ipa = pnb.ipam.ip_addresses.get(address=ip)
-            if ipa:
-                ipa.full_details()  # Ensure all fields are populated
-                # VM interface assignment
-                if ipa.assigned_object_type == "virtualization.vminterface":
-                    vm_obj = ipa.assigned_object.virtual_machine
-                    return [
-                        NetBoxResponse(
-                            name=str(vm_obj),
-                            type=NetBoxTypeEnum.vm,
-                            ip=str(ipa),
-                            responsible_people=(
-                                vm_obj.custom_fields.get("Contact", "").split(",") if vm_obj.custom_fields.get("Contact") else None
-                            ),
-                            usage_notes=vm_obj.custom_fields.get("Notes") if vm_obj.custom_fields.get("Notes") else None,
-                        )
-                    ]
-                # Device interface assignment
-                elif ipa.assigned_object_type == "dcim.interface":
-                    dev_obj = ipa.assigned_object.device
-                    return [
-                        NetBoxResponse(
-                            name=str(dev_obj), type=NetBoxTypeEnum.device, ip=str(ipa), responsible_people=None, usage_notes=None
-                        )
-                    ]
-            raise ValueError(f"No objects found in NetBox matching IP address {ip}")
+                records_by_resource[resource] = resource_records
 
-    except Exception as e:
-        logger.exception("Error getting object info from NetBox")
-        raise ToolError(e)
+            records = []
+            for index in range(limit + 1):
+                for resource in NetBoxResourceEnum:
+                    resource_records = records_by_resource[resource]
+                    if index < len(resource_records):
+                        records.append(resource_records[index])
+                        if len(records) > limit:
+                            break
+                if len(records) > limit:
+                    break
+
+            truncated = len(records) > limit or any(len(items) > limit for items in records_by_resource.values())
+            return NetBoxQueryResponse(
+                resources=list(NetBoxResourceEnum),
+                returned=min(len(records), limit),
+                limit=limit,
+                truncated=truncated,
+                results=records[:limit],
+            )
+        except Exception as e:
+            logger.exception("Error querying NetBox resources")
+            raise ToolError("NetBox query failed.") from e
+        finally:
+            session.close()
+
+    return await asyncio.to_thread(query_sync)
 
 
 @server_mcp.tool(
     annotations={
         "title": "Get VLAN Name from IP Address",
         "readOnlyHint": True,
+        "openWorldHint": True,
     },
     tags={"production"},
 )
@@ -1013,48 +1011,37 @@ async def get_vlan_name_from_ip(ip: IPAddress) -> str:
     - "Get the VLAN name for 2001:db8::1"
     """
 
-    class TimeoutHTTPAdapter(HTTPAdapter):
-        def __init__(self, timeout=REST_TIMEOUT, *args, **kwargs):
-            self.timeout = timeout
-            super().__init__(*args, **kwargs)
+    def query_sync() -> str:
+        session = _create_netbox_session()
+        try:
+            pnb = pynetbox.api(NETBOX_SERVER, NETBOX_API_TOKEN)
+            pnb.http_session = session
+            prefixes = list(pnb.ipam.prefixes.filter(contains=str(ip)))
 
-        def send(self, request, **kwargs):
-            kwargs["timeout"] = kwargs.get("timeout") or self.timeout
-            return super().send(request, **kwargs)
+            if not prefixes:
+                raise ValueError(f"No prefixes found in NetBox containing IP address {ip}")
 
-    session = requests.Session()
-    session.verify = tls_verify
-    adapter = TimeoutHTTPAdapter(timeout=REST_TIMEOUT)
-    session.mount("http://", adapter)
-    session.mount("https://", adapter)
+            prefixes.sort(key=lambda pref: int(str(pref.prefix).split("/")[-1]), reverse=True)
+            for pref in prefixes:
+                if pref.vlan:
+                    return pref.vlan.name
 
-    pnb = pynetbox.api(NETBOX_SERVER, NETBOX_API_TOKEN)
-    pnb.http_session = session
+            return "N/A"
+        finally:
+            session.close()
 
     try:
-        ip_str = str(ip)
-        ip_for_prefix = ip_str.split("/")[0]
-        prefixes = list(pnb.ipam.prefixes.filter(contains=ip_for_prefix))
-
-        if not prefixes:
-            raise ValueError(f"No prefixes found in NetBox containing IP address {ip_for_prefix}")
-
-        prefixes.sort(key=lambda pref: int(str(pref.prefix).split("/")[-1]), reverse=True)
-        for pref in prefixes:
-            if pref.vlan:
-                return pref.vlan.name
-
-        return "N/A"
-
+        return await asyncio.to_thread(query_sync)
     except Exception as e:
         logger.exception("Error getting VLAN name from NetBox for IP %s", ip)
-        raise ToolError(e)
+        raise ToolError("NetBox VLAN lookup failed.") from e
 
 
 @server_mcp.tool(
     annotations={
         "title": "Get Webex Device Info",
         "readOnlyHint": True,
+        "openWorldHint": True,
     },
     tags={"production"},
 )
@@ -1141,6 +1128,7 @@ async def get_webex_device_info(
     annotations={
         "title": "Get Webex Device Info",
         "readOnlyHint": True,
+        "openWorldHint": False,
     },
     tags={"testing"},
 )
@@ -1238,24 +1226,53 @@ async def generate_password(
 
     try:
         num_words = int(words)
-    except ValueError:
-        raise ToolError("num_words is not an integer")
+    except ValueError as exc:
+        raise ToolError("num_words is not an integer") from exc
 
-    cmd = split(f"hankify-pw --num-words {num_words}")
+    cmd = ["hankify-pw", "--num-words", str(num_words)]
     if add_symbol:
         cmd.append("--add-symbol")
 
-    res = run(cmd, capture_output=True, text=True)
-    if res.returncode == 0:
-        return res.stdout
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as exc:
+        logger.exception("Unable to start password generator")
+        raise ToolError("Password generator could not be started.") from exc
 
-    raise ToolError(f"Error generating password: {res.stderr}")
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=REST_TIMEOUT)
+    except TimeoutError as exc:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        await process.wait()
+        raise ToolError("Password generator timed out") from exc
+    except asyncio.CancelledError:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.wait()
+        raise
+
+    if process.returncode == 0:
+        return stdout.decode(errors="replace")
+
+    logger.error("Password generator exited with code %s", process.returncode)
+    raise ToolError("Password generation failed.")
 
 
 @server_mcp.tool(
     annotations={
         "title": "Get AP name from BSSID",
         "readOnlyHint": True,
+        "openWorldHint": False,
     },
     tags={"production"},
 )
@@ -1284,6 +1301,7 @@ async def get_ap_name_from_bssid(bssid: str) -> str:
     annotations={
         "title": "Get AP info (name, location, IP)",
         "readOnlyHint": True,
+        "openWorldHint": False,
     },
     tags={"production"},
 )
@@ -1314,12 +1332,20 @@ async def get_ap_info(
     try:
         with locations_file.open("r") as fd:
             data = yaml.safe_load(fd)
-            if not data or "targets" not in data:
+            if not isinstance(data, dict) or not isinstance(data.get("targets"), dict):
                 logger.warning(f"Invalid AP locations file format in {locations_file}")
                 raise ToolError("Invalid AP locations file format")
 
             wireless_targets = data.get("targets", {}).get("wireless", [])
+            if not isinstance(wireless_targets, list):
+                logger.warning(f"Invalid wireless targets in AP locations file {locations_file}")
+                raise ToolError("Invalid AP locations file format")
+
             for ap in wireless_targets:
+                if not isinstance(ap, dict):
+                    logger.warning(f"Invalid AP entry in locations file {locations_file}")
+                    raise ToolError("Invalid AP locations file format")
+
                 # Match by name if provided
                 if ap_name and ap.get("name") == ap_name:
                     return APLocationResponse(
@@ -1337,18 +1363,21 @@ async def get_ap_info(
 
             search_term = f"name={ap_name}" if ap_name else f"ip={ip}"
             raise ToolError(f"AP with {search_term} not found in locations file")
-    except yaml.YAMLError:
+    except ToolError:
+        raise
+    except yaml.YAMLError as exc:
         logger.exception("Failed to parse YAML file %s", locations_file)
-        raise ToolError("Failed to parse AP locations file")
-    except Exception:
+        raise ToolError("Failed to parse AP locations file") from exc
+    except OSError as e:
         logger.exception("Failed to load AP locations file %s", locations_file)
-        raise ToolError("Failed to load AP locations file")
+        raise ToolError("Failed to load AP locations file") from e
 
 
 @server_mcp.tool(
     annotations={
         "title": "Get Client Details from ISE",
         "readOnlyHint": True,
+        "openWorldHint": True,
     },
     tags={"production"},
 )
@@ -1393,10 +1422,10 @@ async def get_user_details_from_ise(
             response.raise_for_status()
     except httpx.HTTPStatusError as e:
         logger.exception("HTTP error getting client details from ISE")
-        raise ToolError(f"HTTP error {e.response.status_code}: {e.response.text}")
+        raise ToolError(f"ISE lookup failed with HTTP {e.response.status_code}.") from e
     except Exception as e:
         logger.exception("Unable to get client details from ISE")
-        raise ToolError(e)
+        raise ToolError("ISE lookup failed.") from e
 
     session_details = xmltodict.parse(response.text)["sessionParameters"]
 
@@ -1462,6 +1491,7 @@ async def get_user_details_from_ise(
     annotations={
         "title": "Get Client Details from ISE",
         "readOnlyHint": True,
+        "openWorldHint": False,
     },
     tags={"testing"},
 )
@@ -1507,6 +1537,7 @@ async def test_get_user_details_from_ise(
     annotations={
         "title": "Get Client Details from Catalyst Center",
         "readOnlyHint": True,
+        "openWorldHint": True,
     },
     tags={"production"},
 )
@@ -1579,11 +1610,11 @@ async def get_client_details_from_cat_center(
             params: Dict[str, str] = {}
             client = username
 
-            j, response = await get_request_from_cat_center(curl, cheaders, params, client, dnac)
+            j, _ = await get_request_from_cat_center(curl, cheaders, params, client, dnac)
             if not j:
                 continue
 
-            detail = process_cat_center_user(j, response, dnac)
+            detail = process_cat_center_user(j, dnac)
             if not detail:
                 continue
 
@@ -1595,7 +1626,7 @@ async def get_client_details_from_cat_center(
             for macaddr in macs:
                 params = {"macAddress": macaddr}
                 client = macaddr
-                j, response = await get_request_from_cat_center(curl, cheaders, params, client, dnac)
+                j, _ = await get_request_from_cat_center(curl, cheaders, params, client, dnac)
                 if j:
                     jsons[macaddr] = j
 
@@ -1630,6 +1661,7 @@ async def get_client_details_from_cat_center(
     annotations={
         "title": "Get Client Details from Catalyst Center",
         "readOnlyHint": True,
+        "openWorldHint": False,
     },
     tags={"testing"},
 )
@@ -1675,6 +1707,7 @@ async def test_get_client_details_from_cat_center(
     annotations={
         "title": "Get DHCP Lease Info from CPNR",
         "readOnlyHint": True,
+        "openWorldHint": True,
     },
     tags={"production"},
 )
@@ -1708,6 +1741,7 @@ async def get_dhcp_lease_info_from_cpnr(
     annotations={
         "title": "Get DHCP Lease Info from CPNR",
         "readOnlyHint": True,
+        "openWorldHint": False,
     },
     tags={"testing"},
 )
@@ -1754,6 +1788,7 @@ async def test_get_dhcp_lease_info_from_cpnr(
         "title": "Delete DHCP Reservation from CPNR",
         "readOnlyHint": False,
         "destructiveHint": True,
+        "openWorldHint": True,
     },
     meta={"auth_list": ALLOWED_TO_DELETE},
     tags={"admin", "production"},
@@ -1782,11 +1817,11 @@ async def delete_dhcp_reservation_from_cpnr(ip: IPAddress) -> bool:
             response.raise_for_status()
     except httpx.HTTPStatusError as he:
         logger.exception("HTTP error deleting reservation for %s from CPNR", ip)
-        raise ToolError(f"HTTP error {he.response.status_code}: {he.response.text}")
-    except Exception:
+        raise ToolError(f"CPNR reservation deletion failed with HTTP {he.response.status_code}.") from he
+    except Exception as exc:
         msg = "Failed to delete reservation for %s" % ip
         logger.exception(msg)
-        raise ToolError(msg)
+        raise ToolError("Failed to delete the DHCP reservation.") from exc
 
     return True
 
@@ -1794,24 +1829,16 @@ async def delete_dhcp_reservation_from_cpnr(ip: IPAddress) -> bool:
 @server_mcp.tool(
     annotations={
         "title": "Delete DHCP Reservation from CPNR",
-        "readOnlyHint": False,
-        "destructiveHint": True,
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "openWorldHint": False,
     },
     meta={"auth_list": ALLOWED_TO_DELETE},
     tags={"admin", "testing"},
 )
 async def test_delete_dhcp_reservation_from_cpnr(ip: IPAddress) -> bool:
     """
-    Delete a DHCP reservation in CPNR by IP address. Destructive — the reservation cannot be recovered.
-
-    Use when an admin wants to free up a reserved IP so it can be leased dynamically again. Confirm with the user before invoking.
-
-    Required: ip (reserved IPv4 address to delete)
-
-    Examples:
-    - "Delete the DHCP reservation for 10.100.253.10"
-    - "Remove the reservation on 10.100.100.5"
-    - "Free up reserved IP 10.100.50.20"
+    Simulate deleting a DHCP reservation in test mode without contacting CPNR.
     """
 
     if not ip:
@@ -1824,6 +1851,8 @@ async def test_delete_dhcp_reservation_from_cpnr(ip: IPAddress) -> bool:
     annotations={
         "title": "Create DHCP Reservation in CPNR",
         "readOnlyHint": False,
+        "destructiveHint": False,
+        "openWorldHint": True,
     },
     tags={"production"},
 )
@@ -1875,11 +1904,11 @@ async def create_dhcp_reservation_in_cpnr(ip: IPAddress) -> bool:
             response.raise_for_status()
     except httpx.HTTPStatusError as he:
         logger.exception("HTTP error creating reservation for %s => %s in CPNR", ip, mac_addr)
-        raise ToolError(f"HTTP error {he.response.status_code}: {he.response.text}")
-    except Exception:
+        raise ToolError(f"CPNR reservation creation failed with HTTP {he.response.status_code}.") from he
+    except Exception as exc:
         msg = "Failed to create DHCP reservation for %s => %s" % (ip, mac_addr)
         logger.exception(msg)
-        raise ToolError(msg)
+        raise ToolError("Failed to create the DHCP reservation.") from exc
 
     return True
 
@@ -1887,22 +1916,14 @@ async def create_dhcp_reservation_in_cpnr(ip: IPAddress) -> bool:
 @server_mcp.tool(
     annotations={
         "title": "Create DHCP Reservation in CPNR",
-        "readOnlyHint": False,
+        "readOnlyHint": True,
+        "openWorldHint": False,
     },
     tags={"testing"},
 )
 async def test_create_dhcp_reservation_in_cpnr(ip: IPAddress) -> bool:
     """
-    Create a DHCP reservation in CPNR for the MAC currently leasing the given IP.
-
-    Use when a user wants to permanently bind an IP to the device that holds its current lease. The IP must already be leased; the tool errors if it is not, or if the IP is already reserved.
-
-    Required: ip (IPv4 address that is currently leased)
-
-    Examples:
-    - "Reserve 10.100.253.10 for its current client"
-    - "Make the lease on 10.100.100.5 permanent"
-    - "Create a DHCP reservation for 10.100.50.20"
+    Simulate creating a DHCP reservation in test mode without contacting CPNR.
     """
 
     if not ip:
@@ -1915,6 +1936,7 @@ async def test_create_dhcp_reservation_in_cpnr(ip: IPAddress) -> bool:
     annotations={
         "title": "Perform DNS Lookup",
         "readOnlyHint": True,
+        "openWorldHint": True,
     }
 )
 async def perform_dns_lookup(
@@ -1946,40 +1968,41 @@ async def perform_dns_lookup(
     try:
         if ip:
             # Reverse DNS lookup (PTR record)
-            if "/" in ip:
-                ip = ip.split("/")[0]
             rev_name = dns.reversename.from_address(ip)
             try:
                 answer = await dns.asyncresolver.resolve(rev_name, "PTR", lifetime=DNS_TIMEOUT)
-                record_type = "PTR"
                 results = [str(r) for r in answer]
-            except Exception:
-                record_type = "PTR"
+            except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
                 results = []
+            record_type = "PTR"
         else:
             if "." not in hostname:
                 hostname = f"{hostname}.{DNS_DOMAIN}"
             # Forward DNS lookup (A, AAAA, and CNAME records)
             record_types = ["A", "AAAA", "CNAME"]
-            all_results = []
+            answer_results = []
             for rtype in record_types:
                 try:
                     answer = await dns.asyncresolver.resolve(hostname, rtype, lifetime=DNS_TIMEOUT)
-                    if rtype == "CNAME":
-                        all_results.extend([str(r.target) for r in answer])
-                    else:
-                        all_results.extend([str(r) for r in answer])
-                except Exception:
+                except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
                     continue
-            if all_results:
-                record_type = ",".join([rtype for rtype in record_types if any(rtype in str(res) for res in all_results)])
-                results = all_results
+                if rtype == "CNAME":
+                    values = [str(record.target) for record in answer]
+                else:
+                    values = [str(record) for record in answer]
+                if values:
+                    answer_results.append((rtype, values))
+
+            if answer_results:
+                record_type = ",".join(rtype for rtype, _ in answer_results)
+                results = [value for _, values in answer_results for value in values]
             else:
                 record_type = ",".join(record_types)
-                results = [hostname]
+                results = []
 
     except Exception as e:
-        raise ToolError(f"DNS lookup failed: {e}")
+        logger.exception("DNS lookup failed for %s", target)
+        raise ToolError("DNS lookup failed.") from e
 
     return DNSResponse(
         query=target,
@@ -1992,6 +2015,7 @@ async def perform_dns_lookup(
     annotations={
         "title": "Get LibreNMS Alerts for Device",
         "readOnlyHint": True,
+        "openWorldHint": True,
     },
     tags={"production"},
 )
@@ -2016,6 +2040,7 @@ async def get_alerts_for_device(device_name: Hostname) -> List[AlertResponse]:
     annotations={
         "title": "Get all active, acknowledged, worse, better, changed LibreNMS Alerts",
         "readOnlyHint": True,
+        "openWorldHint": True,
     },
     tags={"production"},
 )
@@ -2039,6 +2064,7 @@ async def get_all_active_alerts() -> List[AlertResponse]:
         "title": "Acknowledge LibreNMS Alert",
         "readOnlyHint": False,
         "destructiveHint": False,
+        "openWorldHint": True,
     },
     tags={"production"},
 )
@@ -2072,10 +2098,10 @@ async def acknowledge_librenms_alert(alert_id: int, note: str | None = None, unt
             return True
     except httpx.HTTPStatusError as he:
         logger.exception("Failed to acknolwedge alert in LibreNMS")
-        raise ToolError(f"HTTP error {he.response.status_code}: {he.response.text}")
+        raise ToolError(f"LibreNMS alert acknowledgement failed with HTTP {he.response.status_code}.") from he
     except Exception as e:
         logger.exception("Failed to acknowledge alert in LibreNMS")
-        raise ToolError(e)
+        raise ToolError("LibreNMS alert acknowledgement failed.") from e
 
 
 @server_mcp.tool(
@@ -2114,6 +2140,7 @@ async def get_ipv4_from_ipv6(ipv6: IPAddress) -> IPAddress:
     annotations={
         "title": "Get device details for the Tool",
         "readOnlyHint": True,
+        "openWorldHint": True,
     },
     tags={"production"},
 )
@@ -2169,10 +2196,10 @@ async def get_device_details_from_tool(
                     )
     except httpx.HTTPStatusError as e:
         logger.exception("HTTP error getting device details from Tool")
-        raise ToolError(f"HTTP error {e.response.status_code}: {e.response.text}")
+        raise ToolError(f"Device inventory lookup failed with HTTP {e.response.status_code}.") from e
     except Exception as e:
         logger.exception("Unable to get device details from Tool")
-        raise ToolError(e)
+        raise ToolError("Device inventory lookup failed.") from e
 
 
 @server_mcp.tool(
@@ -2180,6 +2207,7 @@ async def get_device_details_from_tool(
         "title": "Create WiFi Snag",
         "readOnlyHint": False,
         "destructiveHint": False,
+        "openWorldHint": True,
     }
 )
 async def create_wifi_snag(
@@ -2224,10 +2252,10 @@ async def create_wifi_snag(
             data = response.json()
     except httpx.HTTPStatusError as he:
         logger.exception("HTTP error creating GitHub issue in %s", SNAG_REPO)
-        raise ToolError(f"HTTP error {he.response.status_code}: {he.response.text}")
+        raise ToolError(f"GitHub issue creation failed with HTTP {he.response.status_code}.") from he
     except Exception as e:
         logger.exception("Failed to create GitHub issue in %s", SNAG_REPO)
-        raise ToolError(e)
+        raise ToolError("GitHub issue creation failed.") from e
 
     return GitHubIssueResponse(
         number=data.get("number"),

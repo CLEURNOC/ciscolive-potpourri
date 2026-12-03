@@ -1,0 +1,5 @@
+mcpServers:
+  network-info:
+    url: "https://${DHCP_MCP_SERVER}/mcp"
+    transport: streamable-http
+    auth: "${DHCP_MCP_API_TOKEN}"

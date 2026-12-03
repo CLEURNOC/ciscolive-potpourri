@@ -27,7 +27,7 @@ The system consists of two main components:
 │  • OpenAI-compatible API integration │
 │    (Ollama or vLLM backend)          │
 └────────┬─────────────────────────────┘
-         │ stdio transport
+         │ HTTP transport
          ▼
 ┌──────────────────────────────────────┐
 │  dhcp_mcp_server.py                  │
@@ -44,7 +44,7 @@ The system consists of two main components:
 
 ### System Requirements
 
-- Python 3.10 or higher
+- Python 3.11 or higher (required by FastMCP 4.2)
 - Virtual environment (recommended)
 - Network access to:
   - Webex Teams API
@@ -59,7 +59,7 @@ The system consists of two main components:
 
 Key dependencies include:
 
-- `fastmcp` - Model Context Protocol framework
+- `fastmcp` (4.2 or higher within major version 4) - Model Context Protocol framework
 - `fastapi` - Web framework for webhook handling
 - `uvicorn` - ASGI server
 - `httpx` - Async HTTP client
@@ -91,6 +91,28 @@ The agent requires several environment variables to be configured:
 - `DHCP_BOT_MODEL` - LLM model name (default: "gpt-oss")
 - `LOG_LEVEL` - Logging level: DEBUG, INFO, WARNING, ERROR (default: "INFO")
 - `DHCP_BOT_TLS_VERIFY` - Enable TLS verification (default: "true")
+- `DHCP_BOT_MCP_SERVERS_FILE` - Optional YAML file defining one or more MCP servers; defaults to `automation/services/mcp_servers.yaml`
+
+#### Multiple MCP servers
+
+The client always loads servers from the standard FastMCP `mcpServers` YAML structure. It defaults to [mcp_servers.yaml](./mcp_servers.yaml), which connects to the separately running DHCP MCP server over Streamable HTTP. Override the file with `DHCP_BOT_MCP_SERVERS_FILE`. Additional entries can use stdio (`command`, `args`, optional `cwd` and `env`) or HTTP (`url`, optional `transport`, `headers`, and `auth`). The file may reference environment variables as `${VARIABLE}`; unset variables cause startup to fail.
+
+The default server address and token are read from `cleu.config` and `CLEUCreds`; environment variables named `DHCP_MCP_SERVER` and `DHCP_MCP_API_TOKEN` can override them. Keep credentials in the environment or credential store rather than writing secret values into YAML.
+
+Add other MCP servers under `mcpServers` as needed. If multiple servers are configured, their tools are exposed to the model as `<server-name>_<tool-name>`; with one configured server, tool names remain unchanged. The client returns each tool result to the model before requesting its next response, allowing it to use learned hostnames, addresses, and other findings in later troubleshooting calls. A workflow is limited to six tool-calling rounds and ten minutes. On reaching the round limit, the client asks the model to summarize collected evidence; on timeout, it reports that troubleshooting could not be completed.
+
+The DHCP MCP server must be started separately and reachable at the configured URL; the client does not spawn it.
+
+#### Starting the DHCP MCP server over HTTP
+
+`DHCP_BOT_MCP_TRANSPORT` configures the server process, not the bot client. It defaults to `stdio`; set it to `http` before starting the separately hosted ASGI application:
+
+```bash
+cd /path/to/automation/services
+DHCP_BOT_MCP_TRANSPORT=http uvicorn dhcp_mcp_server:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+Bind to the address appropriate for your deployment or reverse proxy. The server's authentication file is resolved relative to its working directory.
 
 #### AI Backend Configuration
 
@@ -176,24 +198,28 @@ The MCP server exposes the following tools to the AI agent:
 
 ### 1. NetBox Integration
 
-#### `get_object_info_from_netbox`
+#### `query_netbox`
 
-Query NetBox network source of truth for devices and VMs.
+Run a read-only search across NetBox devices, IP addresses, and virtual machines.
 
 **Inputs:**
 
-- `ip` (IPAddress): IP address to look up
-- `hostname` (Hostname): Hostname to look up
-- *Note: Only one of ip or hostname may be specified*
+- `search` (optional): A free-text description or identifier, such as "DNS servers"
+- `filters` (optional): NetBox filters applied to all three resource types
+- If the model puts general search text in `filters.q`, the tool normalizes it to `search`
+- `limit` (optional): Maximum results, defaults to 100 and cannot exceed 500
 
 **Returns:**
 
-- List of objects with name, type (device/VM), IP, responsible people, and usage notes
+- Matching records labeled with their source resource; serialized records include tags and custom fields
+- Returned count, requested limit, and a `truncated` flag
 
 **Example queries:**
 
-- "What device has IP 10.1.1.1?"
-- "Show me details for host switch-01"
+- "Show me DNS servers"
+- "What is using IP address 10.1.1.1?"
+- "Find the virtual machines running app services"
+- "Show devices tagged for the wireless network"
 
 ### 2. Webex Device Information
 
@@ -527,10 +553,10 @@ uvicorn dhcp_mcp_client:app --workers 1 --port 9999
 
 ### MCP Connection Issues
 
-1. Ensure `dhcp_mcp_server.py` is in the working directory
-2. Verify Python environment has all dependencies
+1. Confirm the DHCP MCP HTTP server is running and reachable at the URL in the YAML file
+2. Verify the configured authentication token is valid
 3. Check MCP server logs for initialization errors
-4. Confirm stdio transport is working
+4. Confirm the client can establish an HTTP connection with the configured TLS settings
 
 ### Multiple Workers Error
 

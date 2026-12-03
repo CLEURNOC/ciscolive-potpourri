@@ -53,8 +53,9 @@ future
 pyshark
 influxdb
 hankify_pw
-fastmcp>=3.1.1,<4
+fastmcp>=4.2,<5
 httpx
+httpx2
 fastapi
 openai
 prometheus_client
