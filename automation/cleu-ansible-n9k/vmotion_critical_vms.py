@@ -7,13 +7,22 @@ import os
 import json
 import CLEUCreds  # type: ignore
 
-CRITICAL_VMS = [
+CRITICAL_VMS_DC1 = [
     "DC1-AD",
     "CL-VCENTER",
     "DC1-UMBRELLA",
     "DC1-DNS",
     "DC1-DHCP",
     "DC1-ISE",
+]
+
+CRITICAL_VMS_DC2 = [
+    "DC2-AD",
+    "CL-VCENTER",
+    "DC2-UMBRELLA",
+    "DC2-DNS",
+    "DC2-DHCP",
+    "DC2-ISE",
 ]
 
 
@@ -28,8 +37,11 @@ def main():
     )
     args = parser.parse_args()
 
-    if "dc1-" not in args.host:
-        print("ERROR: The target host must be in DC1 and must be specified by hostname.")
+    if "dc1-" not in args.host.lower() and "dc2-" not in args.host.lower():
+        if "dc1-" not in args.host.lower():
+            print("WARNING: The target host SHOULD be in DC1 and must be specified by hostname; use DC2 if you know what you're doing.")
+    else:
+        print("ERROR: The target host must be in either DC1 or DC2 and must be specified by hostname.")
         exit(1)
 
     os.environ["VMWARE_USER"] = CLEUCreds.VMWARE_USER
@@ -46,7 +58,7 @@ def main():
         "-e",
         f"vmware_host={args.host}",
         "-e",
-        f'{{"vms": {json.dumps(CRITICAL_VMS)}}}',
+        f'{{"vms": {json.dumps(CRITICAL_VMS_DC1 if "dc1-" in args.host.lower() else CRITICAL_VMS_DC2)}}}',
         "-e",
         "ansible_python_interpreter={}".format(sys.executable),
         "--tags",
