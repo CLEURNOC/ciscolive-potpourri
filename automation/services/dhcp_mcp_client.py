@@ -259,6 +259,8 @@ class BotState(object):
         environment = {
             "DHCP_MCP_SERVER": C.DHCP_MCP_SERVER,
             "DHCP_MCP_API_TOKEN": CLEUCreds.DHCP_MCP_API_TOKEN,
+            "VMBOT_MCP_HOST": C.VMBOT_MCP_HOST,
+            "VMBOT_MCP_TOKEN": CLEUCreds.VMBOT_MCP_TOKEN,
             **os.environ,
         }
 
