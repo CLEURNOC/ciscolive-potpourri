@@ -546,6 +546,9 @@ Key Instructions:
         available_functions = bot_state.available_functions
         tool_meta = bot_state.tool_meta
         response: ChatCompletion | None = None
+        # True when every tool called in the last round already posted its full message in
+        # this thread (result "posted_in_thread": true, e.g. vm_submit_request): no answer then.
+        posted_in_thread = False
         try:
             async with asyncio.timeout(MAX_AGENT_RUNTIME_SECONDS):
                 for _ in range(MAX_TOOL_ROUNDS):
@@ -561,6 +564,7 @@ Key Instructions:
 
                     message_dict = response.choices[0].message.model_dump(exclude_unset=True)
                     messages.append(message_dict)
+                    round_posted = []
                     for tool in response.choices[0].message.tool_calls:
                         func = tool.function.name
                         args = tool.function.arguments
@@ -577,6 +581,7 @@ Key Instructions:
                                             "tool_call_id": tid,
                                         }
                                     )
+                                    round_posted.append(False)
                                     continue
 
                             try:
@@ -604,6 +609,12 @@ Key Instructions:
                                         "tool_call_id": tid,
                                     }
                                 )
+                                structured = getattr(result, "structured_content", None)
+                                round_posted.append(
+                                    isinstance(structured, dict)
+                                    and structured.get("posted_in_thread") is True
+                                    and not getattr(result, "is_error", False)
+                                )
                             except Exception:
                                 bot_state.logger.exception("MCP tool call %s failed", func)
                                 messages.append(
@@ -613,6 +624,7 @@ Key Instructions:
                                         "tool_call_id": tid,
                                     }
                                 )
+                                round_posted.append(False)
                         else:
                             bot_state.logger.error("Model requested an unknown tool: %s", func)
                             messages.append(
@@ -622,6 +634,8 @@ Key Instructions:
                                     "tool_call_id": tid,
                                 }
                             )
+                            round_posted.append(False)
+                    posted_in_thread = bool(round_posted) and all(round_posted)
                 else:
                     messages.append(
                         {
@@ -648,7 +662,11 @@ Key Instructions:
                 final_content = final_message.content.strip()
                 bot_state.logger.debug("Generated final response (%d characters)", len(final_content))
 
-        if final_content:
+        if posted_in_thread and response is not None:
+            # The MCP server already posted the full message in this thread: a second one from
+            # the model would only repeat it.
+            bot_state.logger.info("Tool already posted in the thread; no reply of our own")
+        elif final_content:
             await bot_state.spark.post_to_spark_async(C.WEBEX_TEAM, bot_state.config.spark_room, final_content, parent=parent)
         else:
             bot_state.logger.warning("No content in final response for user %s" % person["nickName"])
