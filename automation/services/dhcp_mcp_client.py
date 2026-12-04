@@ -529,6 +529,7 @@ Key Instructions:
    - You also take VM requests for the event with the vm_* tools: requesting a new VM, re-using last year's VM, checking the status of requests, and (for approvers) approving, rejecting or changing them.
    - For a VM request, call vm_catalog first and follow its instructions; never answer VM questions from memory.
    - Submitting a request the user has confirmed, and an approver's "approve", "reject" or change in a request's thread, are explicit write requests: call the matching tool.
+   - Approvers may approve their own requests. vm_approve checks who may approve: when a user asks to approve, call it instead of refusing, and pass on its answer.
 
 """
 
@@ -567,7 +568,8 @@ Key Instructions:
                         route = bot_state.tool_routes.get(func)
                         if route:
                             if func in tool_meta and "auth_list" in tool_meta[func]:
-                                if person["from_email"] not in tool_meta[func]["auth_list"]:
+                                allowed = {str(e).lower() for e in tool_meta[func]["auth_list"]}
+                                if person["from_email"].lower() not in allowed:
                                     messages.append(
                                         {
                                             "role": "tool",
