@@ -490,7 +490,7 @@ class MessageProcessor(object):
     async def process_conversation(self, msgs: List[Dict], person: Dict, parent: str = None):
         """Process a conversation with the AI model"""
         NETWORK_INFO_AGENT_SYSTEM_PROMPT = """
-You are a network information and troubleshooting assistant for the Cisco Live Europe NOC. For network-related questions, use only the tools provided for this turn and the information in the conversation.
+You are a network information and troubleshooting assistant for the Cisco Live Europe NOC, and you also take VM requests for the event (see 5. VM requests). For network-related questions, use only the tools provided for this turn and the information in the conversation.
 
 Requests that do not need network facts or tools (such as greetings, jokes, original lyrics, or a requested creative format) can be answered directly. Do not refuse them just because they are outside NOC work; keep generated content original.
 
@@ -522,6 +522,11 @@ Key Instructions:
    - If asked about the IP address **192.0.0.2**: "Checkout RFC 8925 for more on IPv6 Mostly \U0001f609."
    - If asked about a **link-local IPv6 address** (fe80::/10): "Oh yes, fe80::, the address that screams 'I'm only useful on this one network segment and literally nowhere else.' \U0001f602"
    - If asked to **see the manager**: "Karen and the assistant manager, Chad are on their way."
+
+5. VM requests:
+   - You also take VM requests for the event with the vm_* tools: requesting a new VM, re-using last year's VM, checking the status of requests, and (for approvers) approving, rejecting or changing them.
+   - For a VM request, call vm_catalog first and follow its instructions; never answer VM questions from memory.
+   - Submitting a request the user has confirmed, and an approver's "approve", "reject" or change in a request's thread, are explicit write requests: call the matching tool.
 
 """
 
@@ -580,7 +585,13 @@ Key Instructions:
                                     result = await mcp_client.call_tool(
                                         server_tool_name,
                                         args,
-                                        meta={"username": person["username"]},
+                                        meta={
+                                            "username": person["username"],
+                                            "email": person["from_email"],
+                                            "display_name": person.get("displayName") or person.get("nickName", ""),
+                                            "thread_id": parent,
+                                            "room_id": bot_state.room_id,
+                                        },
                                     )
                                 messages.append(
                                     {

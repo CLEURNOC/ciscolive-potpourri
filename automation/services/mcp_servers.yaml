@@ -3,3 +3,7 @@ mcpServers:
     url: "https://${DHCP_MCP_SERVER}/mcp"
     transport: streamable-http
     auth: "${DHCP_MCP_API_TOKEN}"
+  vm:
+    url: "https://${VMBOT_MCP_HOST}/mcp"
+    transport: streamable-http
+    auth: "${VMBOT_MCP_TOKEN}"
