@@ -47,6 +47,9 @@ from fastmcp import FastMCP, Context
 from fastmcp.exceptions import McpError, ToolError
 from fastmcp.server.dependencies import get_http_headers
 from fastmcp.server.middleware import Middleware, MiddlewareContext
+from netmiko import ConnectHandler, redispatch
+from netmiko.exceptions import NetmikoBaseException
+from paramiko import SSHException
 from pydantic import AfterValidator, BaseModel, Field
 from pydantic.fields import FieldInfo
 from requests.adapters import HTTPAdapter
@@ -96,10 +99,10 @@ class HttpMiddleware(Middleware):
     async def on_call_tool(self, context: MiddlewareContext, call_next) -> Any:
         if context.fastmcp_context:
             is_admin = await context.fastmcp_context.get_state("is_admin")
-            tools = await context.fastmcp_context.fastmcp.list_tools()
-            tool = next((t for t in tools if t.name == context.message.name), None)
-            if not is_admin and "admin" in tool.tags:
-                raise ToolError(f"Calling {tool.name} requires admin privileges")
+            if not is_admin:
+                tool = await context.fastmcp_context.fastmcp.get_tool(context.message.name)
+                if tool is not None and "admin" in tool.tags:
+                    raise ToolError(f"Calling {tool.name} requires admin privileges")
             meta = context.fastmcp_context.request_context.meta
             if meta and hasattr(meta, "username"):
                 audit_logger.info(f"User '{meta.username}' is calling tool '{tool.name}'")
@@ -427,6 +430,11 @@ class ToolResponse(BaseModel, extra="forbid"):
 class GitHubIssueResponse(BaseModel, extra="forbid"):
     number: int = Field(..., description="The GitHub issue number.")
     url: str = Field(..., description="The HTML URL for the issue.")
+
+
+class ShowCommandResult(BaseModel, extra="forbid"):
+    command: str
+    output: str
 
 
 # UTILITIES
@@ -891,6 +899,78 @@ async def get_librenms_alerts(device_name: Hostname | None = None) -> List[Alert
 
 
 # TOOLS
+
+
+@server_mcp.tool(
+    annotations={
+        "title": "Run Cisco Show Commands",
+        "readOnlyHint": True,
+        "openWorldHint": True,
+    },
+    tags={"admin", "production"},
+)
+async def run_show_commands(
+    host: Annotated[str, Field(min_length=1, description="Device hostname or IP address")],
+    commands: Annotated[list[str], Field(min_length=1, description="Single-line commands starting with lowercase 'show '")],
+) -> list[ShowCommandResult]:
+    """
+    Run show commands over SSH on a Cisco IOS XE or NX-OS device.
+
+    The tool detects the platform automatically and returns each command's output in input order.
+    Only single-line commands starting with lowercase 'show ' can run. Pipes and redirects are not allowed.
+
+    Required: host (device hostname or IP address), commands (non-empty list of show commands)
+
+    Examples:
+    - "Run show version on core-sw-01"
+    - "Run show interfaces and show ip route on 10.1.2.3"
+    """
+
+    for index, command in enumerate(commands, start=1):
+        if not re.fullmatch(r"show [A-Za-z0-9][A-Za-z0-9 ._:/,-]*", command):
+            raise ToolError(f"Command {index} must start with 'show ' and contain only simple CLI arguments (no pipes or redirects).")
+
+    username = os.getenv("CLI_USER")
+    password = os.getenv("CLI_PASSWORD")
+    if not username or not password:
+        raise ToolError("Set CLI_USER and CLI_PASSWORD on the MCP server to enable SSH.")
+
+    def query_sync() -> list[ShowCommandResult]:
+        results = []
+        try:
+            with ConnectHandler(
+                host=host,
+                device_type="terminal_server",
+                username=username,
+                password=password,
+                ssh_strict=False,
+                system_host_keys=True,
+                conn_timeout=10,
+                banner_timeout=10,
+                auth_timeout=10,
+            ) as connection:
+                # Filter the probe to avoid paging before the platform driver is initialized.
+                version = connection.send_command("show version | include ^Cisco", read_timeout=30)
+                if not isinstance(version, str):
+                    raise ToolError("Expected plain text from the SSH version probe.")
+                if re.search(r"^Cisco IOS[ -]XE Software\b", version, re.MULTILINE):
+                    redispatch(connection, device_type="cisco_xe")
+                elif re.search(r"^Cisco (?:Nexus Operating System|NX-OS Software)\b", version, re.MULTILINE):
+                    redispatch(connection, device_type="cisco_nxos")
+                else:
+                    raise ToolError("Could not identify the device as Cisco IOS XE or NX-OS from show version.")
+
+                for command in commands:
+                    output = connection.send_command(command, read_timeout=30)
+                    if not isinstance(output, str):
+                        raise ToolError("Expected plain text from the SSH command.")
+                    results.append(ShowCommandResult(command=command, output=output))
+        except (NetmikoBaseException, SSHException, OSError) as exc:
+            logger.warning("Show command SSH session failed for %r (%s)", host, type(exc).__name__)
+            raise ToolError(f"SSH show commands failed ({type(exc).__name__}).") from exc
+        return results
+
+    return await asyncio.to_thread(query_sync)
 
 
 @server_mcp.tool(

@@ -69,6 +69,7 @@ Key dependencies include:
 - `dns.asyncresolver` - Async DNS resolution
 - `pydantic` - Data validation
 - `xmltodict` - XML parsing
+- `netmiko` - SSH sessions for Cisco IOS XE and NX-OS show commands
 
 Install dependencies:
 
@@ -409,6 +410,21 @@ Perform forward or reverse DNS lookups.
 
 - "What's the hostname for 10.1.2.3?"
 - "Resolve server-01 to IP"
+
+### 8. Cisco Device CLI
+
+#### `run_show_commands`
+
+Run one or more Cisco show commands in a single SSH session. The server identifies IOS XE or NX-OS with a fixed `show version` probe before running the requested commands. If the probe does not identify either platform, none of the requested commands run. This tool is available in production mode and requires an admin MCP token over HTTP.
+
+Set `CLI_USER` and `CLI_PASSWORD` in the MCP server environment. Use a dedicated device account with command authorization restricted to approved diagnostics, including `show version | include ^Cisco` for platform detection. Unknown host keys are accepted, so the first connection to an unlisted device does not verify its identity. To verify a device on every connection, put its verified key in `~/.ssh/known_hosts` for the server account; a mismatch against a known key is rejected.
+
+**Inputs:**
+
+- `host`: Device hostname or IP address
+- `commands`: A non-empty list, such as `["show version", "show interfaces"]`. Each command must start with lowercase `show ` and use simple single-line CLI arguments. Pipes, redirects, and command separators are rejected before any SSH connection.
+
+**Returns:** A list of `command` and `output` pairs, in input order. Output is plain device text, including any device-reported CLI errors. An SSH or read failure fails the tool call.
 
 ## Usage Examples
 
