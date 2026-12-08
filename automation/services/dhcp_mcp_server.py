@@ -103,9 +103,9 @@ class HttpMiddleware(Middleware):
                 tool = await context.fastmcp_context.fastmcp.get_tool(context.message.name)
                 if tool is not None and "admin" in tool.tags:
                     raise ToolError(f"Calling {tool.name} requires admin privileges")
-            meta = context.fastmcp_context.request_context.meta
-            if meta and hasattr(meta, "username"):
-                audit_logger.info(f"User '{meta.username}' is calling tool '{tool.name}'")
+            request_context = context.fastmcp_context.request_context
+            if request_context and request_context.meta and "username" in request_context.meta:
+                audit_logger.info("User '%s' is calling tool '%s'", request_context.meta["username"], context.message.name)
 
         return await call_next(context)
 
@@ -914,16 +914,17 @@ async def run_show_commands(
     commands: Annotated[list[str], Field(min_length=1, description="Single-line commands starting with lowercase 'show '")],
 ) -> list[ShowCommandResult]:
     """
-    Run show commands over SSH on a Cisco IOS XE or NX-OS device.
+    Gather live troubleshooting data from Cisco IOS XE or NX-OS devices using show commands over SSH.
 
+    Use this tool when troubleshooting requires current device state. Choose the relevant show commands even if the user does not supply one.
     The tool detects the platform automatically and returns each command's output in input order.
     Only single-line commands starting with lowercase 'show ' can run. Pipes and redirects are not allowed.
 
     Required: host (device hostname or IP address), commands (non-empty list of show commands)
 
     Examples:
-    - "Run show version on core-sw-01"
-    - "Run show interfaces and show ip route on 10.1.2.3"
+    - "What software version is core-sw-01 running?": host=core-sw-01, commands=["show version"]
+    - "Check the interface status and routing table on 10.1.2.3": host=10.1.2.3, commands=["show interfaces", "show ip route"]
     """
 
     for index, command in enumerate(commands, start=1):

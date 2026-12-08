@@ -426,6 +426,8 @@ Set `CLI_USER` and `CLI_PASSWORD` in the MCP server environment. Use a dedicated
 
 **Returns:** A list of `command` and `output` pairs, in input order. Output is plain device text, including any device-reported CLI errors. An SSH or read failure fails the tool call.
 
+Use this tool when troubleshooting requires live device data. For example: "What software version is core-sw-01 running?" or "Check the interface status and routing table on 10.1.2.3." The user does not need to supply a CLI command.
+
 ## Usage Examples
 
 ### Basic Queries
