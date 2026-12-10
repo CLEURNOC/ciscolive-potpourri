@@ -276,16 +276,17 @@ def protected_name(name: str, domain: str) -> bool:
     return name.lower() in {"@", domain, domain.rstrip("."), C.PRIMARY_DNS.lower(), C.SECONDARY_DNS.lower()}
 
 
+def txt_payload(value: str) -> str:
+    return re.sub(r"^IN\s+TXT\s+", "", value.strip(), flags=re.IGNORECASE).strip('"')
+
+
 def is_static_txt(rr: dict) -> bool:
-    if rr["rrType"] != "TXT":
-        return False
-    value = re.sub(r"^IN\s+TXT\s+", "", rr["rdata"].strip(), flags=re.IGNORECASE).strip('"')
-    return value.split(maxsplit=1)[:1] == ["v=_static"]
+    return rr["rrType"] == "TXT" and txt_payload(rr["rdata"]).split(maxsplit=1)[:1] == ["v=_static"]
 
 
 def protected_host(rrset: Record | None) -> bool:
     for rr in items(rrset):
-        if is_static_txt(rr) or (rr["rrType"] == "TXT" and DDNS_HARDWARE_ID.fullmatch(rr["rdata"].strip('"'))):
+        if is_static_txt(rr) or (rr["rrType"] == "TXT" and DDNS_HARDWARE_ID.fullmatch(txt_payload(rr["rdata"]))):
             return True
     return False
 
