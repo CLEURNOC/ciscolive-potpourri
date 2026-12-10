@@ -35,6 +35,7 @@ from netbox2cpnr import (
     apply_changes,
     canonical_name,
     desired_records,
+    forward_owner,
     items,
     logger,
     netbox_txt,
@@ -45,6 +46,7 @@ from netbox2cpnr import (
     reverse_zones,
     run,
     save_rrset,
+    zone_rrsets,
 )
 
 
@@ -75,10 +77,6 @@ def plan_removals(
             live.delete()
 
     return [Change(f"DELETE from {owner}: {detail}", remove)]
-
-
-def forward_owner(rrset: Record, domain: str) -> str:
-    return domain if rrset.name == "@" else canonical_name(f"{rrset.name}.{domain}")
 
 
 def plan_forward(edns, rrset: Record, domain: str, hosts: dict[str, Host], aliases: dict[str, Alias]) -> list[Change]:
@@ -116,13 +114,6 @@ def plan_reverse(edns, rrset: Record, domain: str, desired: dict[tuple[str, str]
             raise RuntimeError(f"PTR target {rr['rdata']} is now protected; rerun cleanup")
 
     return plan_removals(edns, rrset, keep, verify_removal=verify_removal)
-
-
-def zone_rrsets(edns, zone: str):
-    for rrset in edns.rrset.all(zoneOrigin=zone):
-        if canonical_name(rrset.zoneOrigin) != zone:
-            raise RuntimeError(f"CPNR returned records outside requested zone {zone}")
-        yield rrset
 
 
 def reconcile(args, pnb, edns, tenants, domain) -> int:

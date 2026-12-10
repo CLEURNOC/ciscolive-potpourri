@@ -23,6 +23,10 @@ configured DNS server names, and hosts with static or DDNS hardware-ID TXT recor
 are protected, as are PTRs pointing to those hosts. Other forward zones and unrelated
 record types are not swept.
 
+Sync also creates missing PTRs for static A and AAAA records in the primary zone
+when their addresses are covered by a configured reverse zone. PTR targets are
+matched case-insensitively.
+
 List every alias that should remain in NetBox, even if it points to a current or
 protected host. Clearing `v6_based_on_v4` removes the generated AAAA record and its
 PTR on the next sync and cleanup; an explicitly assigned IPv6 address still takes

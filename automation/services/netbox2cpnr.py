@@ -276,13 +276,29 @@ def protected_name(name: str, domain: str) -> bool:
     return name.lower() in {"@", domain, domain.rstrip("."), C.PRIMARY_DNS.lower(), C.SECONDARY_DNS.lower()}
 
 
+def is_static_txt(rr: dict) -> bool:
+    if rr["rrType"] != "TXT":
+        return False
+    value = re.sub(r"^IN\s+TXT\s+", "", rr["rdata"].strip(), flags=re.IGNORECASE).strip('"')
+    return value.split(maxsplit=1)[:1] == ["v=_static"]
+
+
 def protected_host(rrset: Record | None) -> bool:
     for rr in items(rrset):
-        if rr["rrType"] == "TXT":
-            value = rr["rdata"].strip('"')
-            if value.split(maxsplit=1)[:1] == ["v=_static"] or DDNS_HARDWARE_ID.fullmatch(value):
-                return True
+        if is_static_txt(rr) or (rr["rrType"] == "TXT" and DDNS_HARDWARE_ID.fullmatch(rr["rdata"].strip('"'))):
+            return True
     return False
+
+
+def forward_owner(rrset: Record, domain: str) -> str:
+    return domain if rrset.name == "@" else canonical_name(f"{rrset.name}.{domain}")
+
+
+def zone_rrsets(edns, zone: str) -> Iterable[Record]:
+    for rrset in edns.rrset.all(zoneOrigin=zone):
+        if canonical_name(rrset.zoneOrigin) != zone:
+            raise RuntimeError(f"CPNR returned records outside requested zone {zone}")
+        yield rrset
 
 
 def netbox_txt(rr: dict) -> bool:
@@ -326,6 +342,7 @@ def ptr_location(address: str, zones: set[str]) -> tuple[str, str] | None:
 
 
 def matching_ptrs(rrset: Record | None, target: str) -> list[dict]:
+    target = canonical_name(target)
     return [rr for rr in items(rrset) if rr["rrType"] == "PTR" and canonical_name(rr["rdata"]) == target]
 
 
@@ -336,8 +353,8 @@ def make_rr(kind: str, value: str, ttl: int | None = None) -> dict:
     return rr
 
 
-def add_rrset(edns, name, zone, rr):
-    return edns.rrset.add(name=name, zoneOrigin=zone, rrList={"CCMRRItem": [rr]})
+def add_rrset(edns, name, zone, *records):
+    return edns.rrset.add(name=name, zoneOrigin=zone, rrList={"CCMRRItem": list(records)})
 
 
 def save_rrset(rrset, records):
@@ -367,6 +384,53 @@ def plan_ptr(edns, address: str, host: Host) -> Change | None:
             lambda: save_rrset(rrset, [dict(rr, ttl=host.ttl) if rr in owned else rr for rr in items(rrset)]),
         )
     return None
+
+
+def plan_static_ptrs(edns, domain: str) -> list[list[Change]]:
+    zones = reverse_zones()
+    targets_by_owner: dict[tuple[str, str], set[str]] = {}
+    for rrset in zone_rrsets(edns, domain):
+        records = items(rrset)
+        if not any(is_static_txt(rr) for rr in records):
+            continue
+        target = forward_owner(rrset, domain)
+        for rr in records:
+            if rr["rrType"] not in ("A", "AAAA"):
+                continue
+            location = ptr_location(rr["rdata"], zones)
+            if location is not None:
+                targets_by_owner.setdefault(location, set()).add(target)
+            else:
+                logger.debug("No configured reverse zone for static address %s", rr["rdata"])
+
+    def plan_owner(name: str, zone: str, targets: set[str]) -> Change | None:
+        def missing(rrset: Record | None) -> list[str]:
+            return [target for target in sorted(targets) if not matching_ptrs(rrset, target)]
+
+        rrset = edns.rrset.get(name, zoneOrigin=zone)
+        absent = missing(rrset)
+        if not absent:
+            return None
+        if any(rr["rrType"] == "CNAME" for rr in items(rrset)):
+            logger.warning("⛔️ Keeping reverse CNAME at %s.%s; cannot add static PTRs", name, zone)
+            return None
+
+        def create():
+            live = edns.rrset.get(name, zoneOrigin=zone)
+            records = [make_rr("PTR", target) for target in missing(live)]
+            if records:
+                if any(rr["rrType"] == "CNAME" for rr in items(live)):
+                    raise RuntimeError(f"Reverse CNAME appeared at {name}.{zone}; rerun sync")
+                if live is None:
+                    add_rrset(edns, name, zone, *records)
+                else:
+                    save_rrset(live, [*items(live), *records])
+
+        return Change(f"CREATE PTR {name}.{zone} -> {', '.join(absent)}", create)
+
+    return [
+        [change] for (name, zone), targets in sorted(targets_by_owner.items()) if (change := plan_owner(name, zone, targets))
+    ]
 
 
 def host_fields(host: Host) -> dict:
@@ -539,11 +603,12 @@ def reconcile(args, pnb, edns, tenants, domain) -> int:
     hosts, aliases = desired_records(pnb, tenants, domain)
     skipped: SimpleQueue[Host] = SimpleQueue()
     host_changes = plan_changes(hosts.values(), plan_host, edns, skipped=skipped)
+    static_ptr_changes = plan_static_ptrs(edns, domain)
     blocked = {host.target for host in drain(skipped)}
     alias_changes = plan_changes((alias for alias in aliases.values() if alias.host.target not in blocked), plan_alias, edns)
     if args.dump_hosts:
         dump_hosts(hosts, aliases, args.hosts_output)
-    return apply_changes(args, edns, host_changes, alias_changes)
+    return apply_changes(args, edns, host_changes, static_ptr_changes, alias_changes)
 
 
 def main() -> int:
