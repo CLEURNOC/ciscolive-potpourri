@@ -491,9 +491,9 @@ Bot: [Automatically uses aa:bb:cc:dd:ee:ff from previous response]
 
 The system prompt directs the agent to select from available tools by capability, follow their advertised schemas, and gather only the read-only evidence needed for diagnosis. Network answers cite their sources, distinguish facts from uncertainty, and avoid Markdown tables in Webex.
 
-Network writes require an explicit operator request. For consequential changes, such as deleting a DHCP reservation or changing a switch port, the prompt requires a preview and confirmation through an application approval flow. Without that flow, the agent is instructed to show the plan but not execute it. The agent should verify any executed change with a read-only check when possible. VM requests retain their separate request and approver workflow.
+Network writes require an explicit operator request. The client includes MCP tool effect annotations in the descriptions it sends to the model. The agent can run a non-destructive write once the target and required inputs are clear, without asking again. For a destructive write or a write with an unspecified effect, it previews the exact change and asks for confirmation before calling the tool. The agent should verify any executed change with a read-only check when possible. VM requests retain their separate request and approver workflow.
 
-The prompt is not an enforcement mechanism. Before exposing switch-port writes, the application must enforce approval for the exact operation at dispatch, and the MCP server must authorize the operator for the target.
+Confirmation in chat is a prompt-level safeguard, not dispatch enforcement. Configure MCP servers to authorize operators for their targets, classify disruptive operations appropriately, and enforce any mandatory approvals outside the model.
 
 ## Security Features
 
