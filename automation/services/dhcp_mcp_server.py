@@ -38,7 +38,7 @@ from typing import Annotated, Any, Dict, List, Tuple
 
 import dns.asyncresolver
 import dns.reversename
-import httpx
+import httpx2
 import pynetbox
 import requests
 import xmltodict
@@ -530,9 +530,9 @@ def parse_relay_info(outd: Dict[str, str]) -> Dict[str, str]:
 
 async def get_request_from_cat_center(
     curl: str, cheaders: Dict[str, str], params: Dict[str, str], client: str, dnac: str
-) -> Tuple[Any, httpx.Response | None]:
+) -> Tuple[Any, httpx2.Response | None]:
     try:
-        async with httpx.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as hclient:
+        async with httpx2.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as hclient:
             response = await hclient.get(curl, headers=cheaders, params=params)
             response.raise_for_status()
     except Exception as e:
@@ -547,7 +547,7 @@ async def get_token_from_cat_center(dnac: str) -> str | None:
     turl = f"https://{dnac}/dna/system/api/v1/auth/token"
     theaders = {"content-type": "application/json"}
     try:
-        async with httpx.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
+        async with httpx2.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
             response = await client.post(turl, headers=theaders, auth=BASIC_AUTH)
             response.raise_for_status()
     except Exception as e:
@@ -660,15 +660,15 @@ async def check_for_reservation(input: CPNRReservationInput | dict) -> CPNRReser
         params = {"lookupKey": mac_addr}
 
     try:
-        async with httpx.AsyncClient(verify=False, timeout=REST_TIMEOUT) as client:
+        async with httpx2.AsyncClient(verify=False, timeout=REST_TIMEOUT) as client:
             response = await client.get(url, auth=BASIC_AUTH, params=params, headers=CNR_HEADERS)
             response.raise_for_status()
-    except httpx.HTTPStatusError as he:
+    except httpx2.HTTPStatusError as he:
         if he.response.status_code == 404:
             return None
         logger.exception("CPNR reservation lookup failed for %s", input.ip or input.mac)
         raise ToolError(f"CPNR reservation lookup failed with HTTP {he.response.status_code}") from he
-    except httpx.HTTPError as he:
+    except httpx2.HTTPError as he:
         logger.exception("Unable to reach CPNR while looking up reservation for %s", input.ip or input.mac)
         raise ToolError("Unable to reach CPNR while looking up the reservation.") from he
 
@@ -712,15 +712,15 @@ async def _get_dhcp_lease_info_from_cpnr(input: CPNRLeaseInput | dict) -> list[C
         client_id = str(input.ip)
 
     try:
-        async with httpx.AsyncClient(verify=False, timeout=REST_TIMEOUT) as client:
+        async with httpx2.AsyncClient(verify=False, timeout=REST_TIMEOUT) as client:
             response = await client.get(url, auth=BASIC_AUTH, headers=CNR_HEADERS, params=params)
             response.raise_for_status()
-    except httpx.HTTPStatusError as he:
+    except httpx2.HTTPStatusError as he:
         if he.response.status_code == 404:
             return None
         logger.exception("CPNR lease lookup failed for %s", client_id)
         raise ToolError(f"CPNR lease lookup failed with HTTP {he.response.status_code}") from he
-    except httpx.HTTPError as he:
+    except httpx2.HTTPError as he:
         logger.exception("Unable to reach CPNR while looking up lease for %s", client_id)
         raise ToolError("Unable to reach CPNR while looking up the lease.") from he
 
@@ -834,7 +834,7 @@ async def get_librenms_alerts(device_name: Hostname | None = None) -> List[Alert
     headers = {"X-Auth-Token": LIBRENMS_TOKEN}
 
     try:
-        async with httpx.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
+        async with httpx2.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
             response = await client.get(url, headers=headers, params=params)
             response.raise_for_status()
             data = response.json()
@@ -882,7 +882,7 @@ async def get_librenms_alerts(device_name: Hostname | None = None) -> List[Alert
                     )
                 )
 
-    except httpx.HTTPStatusError as he:
+    except httpx2.HTTPStatusError as he:
         if device_name:
             logger.exception("HTTP error getting alerts for device %s from LibreNMS", device_name)
         else:
@@ -1494,14 +1494,14 @@ async def get_user_details_from_ise(
         url = f"https://{ISE_SERVER}/admin/API/mnt/Session/UserName/{username}"
 
     try:
-        async with httpx.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
+        async with httpx2.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
             response = await client.get(
                 url,
                 auth=(ISE_API_USER, ISE_API_PASS),
                 headers={"Accept": "application/xml"},
             )
             response.raise_for_status()
-    except httpx.HTTPStatusError as e:
+    except httpx2.HTTPStatusError as e:
         logger.exception("HTTP error getting client details from ISE")
         raise ToolError(f"ISE lookup failed with HTTP {e.response.status_code}.") from e
     except Exception as e:
@@ -1893,10 +1893,10 @@ async def delete_dhcp_reservation_from_cpnr(ip: IPAddress) -> bool:
 
     url = f"{DHCP_BASE}/Reservation/{ip}"
     try:
-        async with httpx.AsyncClient(verify=False, timeout=REST_TIMEOUT) as client:
+        async with httpx2.AsyncClient(verify=False, timeout=REST_TIMEOUT) as client:
             response = await client.delete(url, auth=BASIC_AUTH, headers=CNR_HEADERS)
             response.raise_for_status()
-    except httpx.HTTPStatusError as he:
+    except httpx2.HTTPStatusError as he:
         logger.exception("HTTP error deleting reservation for %s from CPNR", ip)
         raise ToolError(f"CPNR reservation deletion failed with HTTP {he.response.status_code}.") from he
     except Exception as exc:
@@ -1980,10 +1980,10 @@ async def create_dhcp_reservation_in_cpnr(ip: IPAddress) -> bool:
         "lookupKeyType": AT_MACADDR,
     }
     try:
-        async with httpx.AsyncClient(verify=False, timeout=REST_TIMEOUT) as client:
+        async with httpx2.AsyncClient(verify=False, timeout=REST_TIMEOUT) as client:
             response = await client.post(url, auth=BASIC_AUTH, headers=CNR_HEADERS, json=payload)
             response.raise_for_status()
-    except httpx.HTTPStatusError as he:
+    except httpx2.HTTPStatusError as he:
         logger.exception("HTTP error creating reservation for %s => %s in CPNR", ip, mac_addr)
         raise ToolError(f"CPNR reservation creation failed with HTTP {he.response.status_code}.") from he
     except Exception as exc:
@@ -2173,11 +2173,11 @@ async def acknowledge_librenms_alert(alert_id: int, note: str | None = None, unt
         payload["note"] = note
 
     try:
-        async with httpx.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
+        async with httpx2.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
             response = await client.put(url, headers=headers, json=payload)
             response.raise_for_status()
             return True
-    except httpx.HTTPStatusError as he:
+    except httpx2.HTTPStatusError as he:
         logger.exception("Failed to acknolwedge alert in LibreNMS")
         raise ToolError(f"LibreNMS alert acknowledgement failed with HTTP {he.response.status_code}.") from he
     except Exception as e:
@@ -2249,7 +2249,7 @@ async def get_device_details_from_tool(
     matcher = name or asset_tag or ip
 
     try:
-        async with httpx.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
+        async with httpx2.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
             response = await client.get(
                 f"http://{TOOL}/get/switches/json",
             )
@@ -2275,7 +2275,7 @@ async def get_device_details_from_tool(
                         location=device_location,
                         returned=device_returned,
                     )
-    except httpx.HTTPStatusError as e:
+    except httpx2.HTTPStatusError as e:
         logger.exception("HTTP error getting device details from Tool")
         raise ToolError(f"Device inventory lookup failed with HTTP {e.response.status_code}.") from e
     except Exception as e:
@@ -2329,11 +2329,11 @@ async def create_wifi_snag(
     }
 
     try:
-        async with httpx.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
+        async with httpx2.AsyncClient(verify=tls_verify, timeout=REST_TIMEOUT) as client:
             response = await client.post(url, headers=headers, json=payload)
             response.raise_for_status()
             data = response.json()
-    except httpx.HTTPStatusError as he:
+    except httpx2.HTTPStatusError as he:
         logger.exception("HTTP error creating GitHub issue in %s", SNAG_REPO)
         raise ToolError(f"GitHub issue creation failed with HTTP {he.response.status_code}.") from he
     except Exception as e:

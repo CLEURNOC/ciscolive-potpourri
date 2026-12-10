@@ -62,7 +62,8 @@ Key dependencies include:
 - `fastmcp` (4.2 or higher within major version 4) - Model Context Protocol framework
 - `fastapi` - Web framework for webhook handling
 - `uvicorn` - ASGI server
-- `httpx` - Async HTTP client
+- `httpx2` - Async HTTP client for the DHCP MCP server and FastMCP 4 transport
+- `httpx` - Async HTTP client for the OpenAI SDK and Sparker
 - `pynetbox` - NetBox API client
 - `openai` - OpenAI-compatible API client (works with Ollama and vLLM)
 - `sparker` - Webex Teams API wrapper
@@ -546,7 +547,7 @@ uvicorn dhcp_mcp_client:app --workers 1 --port 9999
 ### Resource Management
 
 - Automatic cleanup via lifespan context manager
-- Async context managers for HTTP clients (Sparker, httpx)
+- Async context managers for HTTP clients (Sparker, httpx2)
 - MCP client properly closed on shutdown
 - Webhook unregistration on shutdown
 
@@ -710,7 +711,7 @@ systemctl start network-info-agent
 ## Performance Considerations
 
 - **Connection Pooling**: HTTP clients use connection pooling for efficiency
-- **Async Operations**: All I/O operations are async (httpx, FastMCP)
+- **Async Operations**: Server HTTP requests use httpx2 and MCP transport uses FastMCP
 - **Resource Cleanup**: Proper async context managers prevent leaks
 - **LLM Timeout**: OpenAI client has 240s timeout for complex queries (applies to both Ollama and vLLM backends)
 - **REST Timeouts**: Network APIs have configurable timeouts (default 10s)
