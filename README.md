@@ -22,6 +22,8 @@ that are not desired by NetBox, plus obsolete NetBox host TXT metadata. The zone
 configured DNS server names, and hosts with static or DDNS hardware-ID TXT records
 are protected, as are PTRs pointing to those hosts. Other forward zones and unrelated
 record types are not swept.
+Before applying a deletion, cleanup re-reads the RRSet, preserves newly arrived
+records, and checks again for static or DDNS protection.
 
 Sync also creates missing PTRs for static A and AAAA records in the primary zone
 when their addresses are covered by a configured reverse zone. PTR targets are

@@ -84,7 +84,7 @@ class Alias:
 @dataclass(frozen=True)
 class Change:
     name: str
-    apply: Callable[[], None]
+    apply: Callable[[], bool | None]
 
 
 class TimeoutHTTPAdapter(HTTPAdapter):
@@ -574,7 +574,9 @@ def apply_changes(args, edns, *phases) -> int:
 
     def apply(changes):
         for change in changes:
-            change.apply()
+            if change.apply() is False:
+                logger.debug("No longer needed: %s", change.name)
+                continue
             emoji = "🧼" if change.name.startswith("DELETE ") else "🎨"
             logger.info("%s %s", emoji, change.name)
 

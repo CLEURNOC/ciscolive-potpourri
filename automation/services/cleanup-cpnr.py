@@ -50,31 +50,46 @@ from netbox2cpnr import (
 )
 
 
+def record_key(rr: dict) -> tuple[str, str, str]:
+    kind, data = rr["rrType"], rr["rdata"]
+    if kind in ("CNAME", "PTR"):
+        data = canonical_name(data)
+    elif kind in ("A", "AAAA"):
+        data = str(ipaddress.ip_address(data))
+    return kind, rr.get("rrClass", "IN"), data
+
+
 def plan_removals(
-    edns, rrset: Record, keep: Callable[[dict], bool], *, verify_removal: Callable[[dict], None] | None = None
+    edns,
+    rrset: Record,
+    keep: Callable[[dict], bool],
+    *,
+    preserve_rrset: Callable[[Record], bool] | None = None,
+    preserve_record: Callable[[dict], bool] | None = None,
 ) -> list[Change]:
     name, zone = rrset.name, rrset.zoneOrigin
-    before = list(items(rrset))
-    remaining = [rr for rr in before if keep(rr)]
-    if before == remaining:
+    removals = [rr for rr in items(rrset) if not keep(rr)]
+    if not removals:
         return []
     owner = zone if name == "@" else f"{name}.{zone}"
-    removals = [rr for rr in before if rr not in remaining]
+    planned_keys = {record_key(rr) for rr in removals}
     detail = ", ".join(f"{rr['rrType']} {rr['rdata']}" for rr in removals)
 
-    def remove():
+    def remove() -> bool:
         live = edns.rrset.get(name, zoneOrigin=zone)
-        if live is None:
-            return
-        if items(live) != before:
-            raise RuntimeError(f"RRSet {owner} changed after planning; rerun cleanup")
-        if verify_removal:
-            for rr in removals:
-                verify_removal(rr)
+        if live is None or (preserve_rrset and preserve_rrset(live)):
+            return False
+        live_records = items(live)
+        remaining = [
+            rr for rr in live_records if record_key(rr) not in planned_keys or (preserve_record and preserve_record(rr))
+        ]
+        if len(remaining) == len(live_records):
+            return False
         if remaining:
             save_rrset(live, remaining)
         else:
             live.delete()
+        return True
 
     return [Change(f"DELETE from {owner}: {detail}", remove)]
 
@@ -95,7 +110,7 @@ def plan_forward(edns, rrset: Record, domain: str, hosts: dict[str, Host], alias
             case _:
                 return host is not None or not netbox_txt(rr)
 
-    return plan_removals(edns, rrset, keep)
+    return plan_removals(edns, rrset, keep, preserve_rrset=protected_host)
 
 
 def plan_reverse(edns, rrset: Record, domain: str, desired: dict[tuple[str, str], str], protected: set[str]) -> list[Change]:
@@ -107,13 +122,12 @@ def plan_reverse(edns, rrset: Record, domain: str, desired: dict[tuple[str, str]
         ptr_target = canonical_name(rr["rdata"])
         return ptr_target == target or ptr_target in protected
 
-    def verify_removal(rr):
+    def preserve_record(rr):
         target = canonical_name(rr["rdata"])
         suffix = "." + domain
-        if target.endswith(suffix) and protected_host(edns.rrset.get(target.removesuffix(suffix), zoneOrigin=domain)):
-            raise RuntimeError(f"PTR target {rr['rdata']} is now protected; rerun cleanup")
+        return target.endswith(suffix) and protected_host(edns.rrset.get(target.removesuffix(suffix), zoneOrigin=domain))
 
-    return plan_removals(edns, rrset, keep, verify_removal=verify_removal)
+    return plan_removals(edns, rrset, keep, preserve_record=preserve_record)
 
 
 def reconcile(args, pnb, edns, tenants, domain) -> int:
