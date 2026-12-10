@@ -224,19 +224,27 @@ def main() -> None:
     dns_servers = [
         "10.100.253.6",
         "10.100.254.6",
-        "2a11:d940:2:64fd::6",
-        "2a11:d940:2:64fe::6",
+        "2a12:fac0:c1c0:64fd::6",
+        "2a12:fac0:c1c0:64fe::6",
+    ]
+
+    public_dns_servers = [
+        "10.128.0.3",
+        "10.128.0.4",
+        "2a12:fac0:c1c0:8000::3",
+        "2a12:fac0:c1c0:8000::4",
     ]
 
     dns64_servers = [
-        "10.100.253.64",
-        "10.100.254.64",
-        "2a11:d940:2:64fd::100",
-        "2a11:d940:2:64fe::100",
+        "10.128.0.5",
+        "10.128.0.6",
+        "2a12:fac0:c1c0:8000::5",
+        "2a12:fac0:c1c0:8000::6",
     ]
 
     # Target configurations
     regular_targets = [f"cl-freebsd.{C.DNS_DOMAIN}", "google.com"]
+    public_targets = ["google.com", "cloudflare.com"]
     dns64_targets = ["github.com", "slack.com"]
 
     # Load previous state
@@ -249,6 +257,15 @@ def main() -> None:
         query_types=("A", "AAAA"),
     )
     curr_state = test_dns_servers(regular_config, prev_state)
+
+    # Test public DNS servers (A and AAAA records)
+    public_config = DNSTestConfig(
+        servers=public_dns_servers,
+        targets=public_targets,
+        query_types=("A", "AAAA"),
+    )
+    public_state = test_dns_servers(public_config, prev_state)
+    curr_state.results.update(public_state.results)
 
     # Test DNS64 servers (AAAA records only)
     dns64_config = DNSTestConfig(
