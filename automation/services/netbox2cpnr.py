@@ -53,6 +53,8 @@ from utils import dedup_cnames, launch_parallel_task, lock_cpnr_sync, restart_dn
 logger = logging.getLogger(__name__)
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 DDNS_HARDWARE_ID = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2})+|[0-9:]+", re.IGNORECASE)
+TTL_COMPONENT = re.compile(r"([0-9]{1,10})([wdhms])")
+TTL_UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60, "s": 1}
 RecordT = TypeVar("RecordT")
 CPNR_WORKERS = 10
 
@@ -393,9 +395,19 @@ def make_rr(kind: str, value: str, ttl: int | None = None) -> dict:
 def ttl_matches(value: object, desired: int | None) -> bool:
     if desired is None:
         return True
-    if isinstance(value, str) and value.strip().isascii() and value.strip().isdecimal():
-        return int(value) == desired
-    return type(value) is int and value == desired
+    if not isinstance(value, str):
+        return type(value) is int and value == desired
+    text = value.strip().lower()
+    if re.fullmatch(r"[0-9]{1,10}", text):
+        return int(text) == desired
+    end = seconds = 0
+    for component in TTL_COMPONENT.finditer(text):
+        if component.start() != end:
+            return False
+        count, unit = component.groups()
+        seconds += int(count) * TTL_UNIT_SECONDS[unit]
+        end = component.end()
+    return end > 0 and end == len(text) and seconds == desired
 
 
 def add_rrset(edns, name, zone, *records):
