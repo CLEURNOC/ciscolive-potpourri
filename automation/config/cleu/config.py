@@ -1,6 +1,6 @@
 class Config:
-    WEBEX_TEAM = "CLEUR 26 NOC"
-    CISCOLIVE_YEAR = "2026"
+    WEBEX_TEAM = "CLEUR 27 NOC"
+    CISCOLIVE_YEAR = "2027"
     DNS_DOMAIN = "cleur.network"
     SMTP_SERVER = "10.100.252.13"
     VPN_SERVER_IP = "45.157.175.59"
@@ -15,12 +15,12 @@ class Config:
     IPV6_PREFIX_SIZE = 48
     VLAN_OCTET = 2
     IDF_OCTET = 3
-    IPV6_PREFIX = "2a11:d940:2::"
+    IPV6_PREFIX = "2a12:fac0:c1c0::"
 
     REVERSE_ZONE_MAP = {
         "v4_private": "10.in-addr.arpa.",
-        "v4_public": "13.97.83.in-addr.arpa.",
-        "v6": "2.0.0.0.0.4.9.d.1.1.a.2.ip6.arpa.",
+        "v4_public": "59.23.185.in-addr.arpa.",
+        "v6": "0.c.1.c.0.c.a.f.2.1.a.2.ip6.arpa.",
     }
 
     PRIMARY_DNS = "dc1-dns"
@@ -54,6 +54,11 @@ class Config:
     CPNR_SERVERS = [f"dc1-dhcp.{DNS_DOMAIN}", f"dc2-dhcp.{DNS_DOMAIN}", f"dc1-dns.{DNS_DOMAIN}", f"dc2-dns.{DNS_DOMAIN}"]
     UMBRELLA_ORGID = "1912631"
     LLAMA_URL = f"https://cl-llama.{DNS_DOMAIN}"
-    AI_USES_OLLAMA = True
-    AI_HOST = LLAMA_URL
+    AI_USES_OLLAMA = False
+    AI_HOST = "https://llm.apps.cl-ocp.cleur.network"
     DHCP_MCP_SERVER = f"dhcp-mcp-server.{DNS_DOMAIN}"
+    LIBRENMS_BASE = f"https://librenms.{DNS_DOMAIN}"
+    BSSID_CACHE_FILE = "/home/jclarke/bssid_cache.json"
+    SNAG_REPO = "CLEUR-bot/wireless-snag-list"
+    VMBOT_MCP_HOST = "vmbot.apps.cl-ocp.cleur.network"
+

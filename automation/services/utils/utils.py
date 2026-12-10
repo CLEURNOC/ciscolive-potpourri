@@ -2,8 +2,12 @@ from elemental_utils import ElementalDns, ElementalCdns
 from elemental_utils import cpnr
 from typing import List
 import concurrent.futures
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager
+import fcntl
 import logging
 import ipaddress
+from pathlib import Path
 import re
 
 
@@ -20,7 +24,7 @@ def normalize_cnames(cnames: List[str], domain: str) -> List[str]:
         :List[str]: Normalized list of CNAMEs
     """
 
-    cnames = [s.strip() for s in cnames]
+    cnames = [s.strip() for s in cnames if s.strip()]
     cnames = list(map(lambda s: s + "." if ("." in s and not s.endswith(".")) else s, cnames))
     cnames = list(map(lambda s: s + f".{domain}" if (not s.endswith(".")) else s, cnames))
 
@@ -61,14 +65,21 @@ def get_cname_record(alias: str, domain: str, edns: ElementalDns) -> cpnr.models
 
 
 def launch_parallel_task(
-    task, task_name: str, iterator: list, name_attribute: str, workers: int = 20, stop_on_error: bool = False, /, *args
+    task: Callable,
+    task_name: str,
+    iterator: Iterable,
+    name_attribute: str | None,
+    workers: int = 20,
+    stop_on_error: bool = False,
+    /,
+    *args,
 ) -> bool:
     """Execute a parallel task using thread pools.
 
     Args:
         :task (function): Task/function to execute
         :task_name str: Description of the task
-        :iterator list: List of items on which to run the task
+        :iterator Iterable: Items on which to run the task
         :name_attribute str: Name of the attribute to identify the item
         :workers int: Number of threads to use (default: 20)
         :stop_on_error bool: Whether to stop if an error is encountered (default: False)
@@ -79,22 +90,36 @@ def launch_parallel_task(
     """
     logger = logging.getLogger(__name__)
     result = True
+    items = iter(iterator)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        future_task = {executor.submit(task, item, *args): item for item in iterator}
-        for ft in concurrent.futures.as_completed(future_task):
-            item = future_task[ft]
-            try:
-                ft.result()
-            except Exception as e:
-                if not name_attribute:
-                    logger.exception(f"⛔️ Failed to {task_name} for {item}: {e}")
-                else:
-                    logger.exception(f"⛔️ Failed to {task_name} for {getattr(item, name_attribute)}: {e}")
-                result = False
-                if stop_on_error:
-                    break
+        pending = {executor.submit(task, item, *args): item for _, item in zip(range(workers), items)}
+        while pending:
+            done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                item = pending.pop(future)
+                try:
+                    future.result()
+                except Exception:
+                    identifier = getattr(item, name_attribute, item) if name_attribute else item
+                    logger.exception("⛔️ Failed to %s for %s", task_name, identifier)
+                    result = False
+
+            if result or not stop_on_error:
+                for _, item in zip(range(len(done)), items):
+                    pending[executor.submit(task, item, *args)] = item
 
     return result
+
+
+@contextmanager
+def lock_cpnr_sync():
+    """Keep the NetBox sync and cleanup jobs from overlapping under one account."""
+    with (Path.home() / ".netbox-cpnr.lock").open("a") as lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Another NetBox/CPNR sync or cleanup is running") from exc
+        yield
 
 
 def restart_dns_servers(edns: ElementalDns, cdnses: list) -> None:
@@ -157,11 +182,12 @@ def get_reverse_zone(ip: str, prefix_size: int = 48, rzone_dict: dict[str, str] 
     return rzone_name
 
 
-def parse_txt_record(txt_record: str) -> dict:
+def parse_txt_record(txt_record: str, version: str = "_netbox") -> dict[str, str]:
     """Parse a NetBox TXT record and return a dict of it.
 
     Args:
         :txt_record str: String representation of the TXT record data
+        :version str: Expected ownership metadata marker
 
     Returns:
         :dict: Dict of the results with each field a key
@@ -169,15 +195,14 @@ def parse_txt_record(txt_record: str) -> dict:
     result = {}
 
     txt_record = txt_record.strip('"')
-    if not txt_record.startswith("v=_netbox"):
+    header, *key_vals = txt_record.split()
+    if header != f"v={version}":
         raise ValueError(f"Invalid NetBox TXT record data: {txt_record}")
 
-    key_vals = txt_record.split(" ")
     for key_val in key_vals:
-        if "=" in key_val:
-            (key, value) = key_val.split("=")
-            result[key] = value
-        else:
-            result[key_val] = None
+        key, separator, value = key_val.partition("=")
+        if not separator or not key or not value or key in result:
+            raise ValueError(f"Invalid key/value in NetBox TXT metadata: {key_val!r}")
+        result[key] = value
 
     return result

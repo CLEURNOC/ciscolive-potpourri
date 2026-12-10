@@ -1,3 +1,29 @@
 # ciscolive-potpourri
 
 This is a collection of tools and scripts used to automate the Data Center and overall network monitoring of Cisco Live Europe.
+
+## NetBox → CPNR DNS
+
+Run [netbox2cpnr.py](automation/services/netbox2cpnr.py) to create or update DNS records,
+then [cleanup-cpnr.py](automation/services/cleanup-cpnr.py) after a successful sync to
+remove stale records. Use `--tenant NAME` for both jobs. Cleanup requires exactly one
+tenant; `--site NAME` only works for cleanup if it selects one tenant. Start with
+`--dry-run` to print the plan.
+`--tenant NAME --dummy SERVER` directs DNS operations to that CPNR server instead of the
+configured server; NetBox is still read from its configured endpoint.
+
+Run both jobs on the same host under the same account: they share `~/.netbox-cpnr.lock`.
+A planning error prevents writes. A write failure stops scheduling new work and exits
+nonzero; writes already in flight may finish. Inspect a fresh dry-run before retrying.
+
+**Cleanup treats the primary forward zone and the configured reverse zones as dedicated
+to the selected tenant.** It removes A, AAAA, PTR, and CNAME records in those zones
+that are not desired by NetBox, plus obsolete NetBox host TXT metadata. The zone apex,
+configured DNS server names, and hosts with static or DDNS hardware-ID TXT records
+are protected, as are PTRs pointing to those hosts. Other forward zones and unrelated
+record types are not swept.
+
+List every alias that should remain in NetBox, even if it points to a current or
+protected host. Clearing `v6_based_on_v4` removes the generated AAAA record and its
+PTR on the next sync and cleanup; an explicitly assigned IPv6 address still takes
+precedence. Addresses outside the configured reverse zones get no PTR from sync.

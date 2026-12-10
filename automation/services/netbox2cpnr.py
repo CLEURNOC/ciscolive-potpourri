@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 #
-# Copyright (c) 2017-2025  Joe Clarke <jclarke@cisco.com>
+# Copyright (c) 2017-2026  Joe Clarke <jclarke@cisco.com>
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -24,836 +24,531 @@
 # OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 # SUCH DAMAGE.
 
+from __future__ import annotations
+
 import argparse
 import ipaddress
 import logging
 import logging.config
 import os
-
-# import json
 import re
-import requests
-from requests.adapters import HTTPAdapter
-import sys
-from dataclasses import dataclass, field
-from threading import Lock
-from typing import List, Tuple, Union
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from queue import Empty, SimpleQueue
+from typing import TypeVar
 
 import CLEUCreds  # type: ignore
 import pynetbox
+import requests
 from cleu.config import Config as C  # type: ignore
-
-# from pynetbox.models.virtualization import VirtualMachines
 from colorama import Fore, Style
-# from elemental_utils.cpnr.query import RequestError
-from elemental_utils import ElementalDns, cpnr  # type: ignore
-from elemental_utils.cpnr.query import RequestError  # type: ignore
-from pynetbox.core.response import Record
+from elemental_utils import ElementalDns  # type: ignore
+from elemental_utils.cpnr.models.model import Record  # type: ignore
 from pynetbox.models.ipam import IpAddresses
-from utils import dedup_cnames, get_cname_record, get_reverse_zone, launch_parallel_task, restart_dns_servers
+from requests.adapters import HTTPAdapter
 
-# import hvac
+from utils import dedup_cnames, launch_parallel_task, lock_cpnr_sync, restart_dns_servers
 
-logging.config.fileConfig(os.path.realpath(os.path.dirname(os.path.realpath(__file__)) + "/dns_logger.conf"))
 logger = logging.getLogger(__name__)
-
-EDNS_MODIFIED = False
-
-
-@dataclass
-class ARecord:
-    """Class representing a DNS Address record."""
-
-    hostname: str
-    ips: List[str]
-    domain: str
-    nb_record: IpAddresses
-    ttl: int
-    _name: str
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+DDNS_HARDWARE_ID = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2})+|[0-9:]+", re.IGNORECASE)
+RecordT = TypeVar("RecordT")
 
 
-@dataclass
-class CNAMERecord:
-    """Class representing a DNS CNAME record."""
-
-    alias: str
-    domain: str
-    host: ARecord
-    ttl: int
-    _name: str
-
-
-@dataclass
-class PTRRecord:
-    """Class representing a DNS PTR record."""
-
-    rev_ip: str
-    hostname: str
-    rzone: str
-    nb_record: IpAddresses
-    _name: str
-
-
-@dataclass
-class TXTRecord:
-    """Class representing a DNS TXT record."""
-
+@dataclass(frozen=True)
+class Host:
     name: str
-    value: str
+    domain: str
+    addresses: frozenset[str]
+    ip: IpAddresses
+    tenant_id: int
+    ttl: int | None
+
+    @property
+    def target(self) -> str:
+        return f"{self.name}.{self.domain}"
 
 
-@dataclass
-class DnsRecords:
-    """Class for tracking DNS records to delete and create."""
+@dataclass(frozen=True)
+class Alias:
+    name: str
+    domain: str
+    host: Host
 
-    creates: list = field(default_factory=list)
-    deletes: List[Tuple] = field(default_factory=list)
-    all: list = field(default_factory=list)
-    lock: Lock = Lock()
-
-
-def get_txt_record(ip: IpAddresses) -> str:
-    """Return a serialized form of an IP/VM/device object for use in a TXT record.
-
-    Args:
-        :ip IpAddresses: IP address object to process
-
-    Returns:
-        :str: TXT record data
-    """
-    result = "v=_netbox "
-    atype = ip.assigned_object_type
-    if atype == "virtualization.vminterface":
-        result += (
-            f"url={ip.assigned_object.virtual_machine.serialize()['url']} type=vm id={ip.assigned_object.virtual_machine.id} ip_id={ip.id}"
-        )
-    elif atype == "dcim.interface":
-        result += f"url={ip.assigned_object.device.serialize()['url']} type=device id={ip.assigned_object.device.id} ip_id={ip.id}"
-    else:
-        result += f"ip_id={ip.id} type=ip"
-
-    return f'"{result}"'
+    @property
+    def owner(self) -> str:
+        return f"{self.name}.{self.domain}"
 
 
-def get_dns_name(ip: IpAddresses) -> str | None:
-    """Get a DNS name based on the IP object's assigned object.
+@dataclass(frozen=True)
+class Change:
+    name: str
+    apply: Callable[[], None]
 
-    Args:
-        :ip IpAddresses: IP address object to check
 
-    Returns:
-        :str: DNS name if one is found else None
-    """
-    dns_name = None
-    try:
-        if ip.family.value == 4:
-            if ip.assigned_object:
-                atype = ip.assigned_object_type
-                aobj = ip.assigned_object
-                if atype == "virtualization.vminterface":
-                    if aobj.virtual_machine.primary_ip4 == ip:
-                        dns_name = aobj.virtual_machine.name.lower()
-                    elif ip.dns_name and ip.dns_name != "":
-                        dns_name = ip.dns_name.strip().lower()
-                elif atype == "dcim.interface":
-                    if aobj.device.primary_ip4 == ip:
-                        dns_name = aobj.device.name.lower()
-                    elif ip.dns_name and ip.dns_name != "":
-                        dns_name = ip.dns_name.strip().lower()
-            elif ip.dns_name and ip.dns_name != "":
-                dns_name = ip.dns_name.strip().lower()
-        elif ip.family.value == 6:
-            # atype = ip.assigned_object_type
-            # aobj = ip.assigned_object
-            # if atype == "virtualization.vminterface":
-            #     if aobj.virtual_machine.primary_ip6 == ip:
-            #         dns_name = aobj.virtual_machine.name.lower()
-            #     elif ip.dns_name and ip.dns_name != "":
-            #         dns_name = ip.dns_name.strip().lower()
-            # elif atype == "dcim.interface":
-            #     if aobj.device.primary_ip6 == ip:
-            #         dns_name = aobj.device.name.lower()
-            #     elif ip.dns_name and ip.dns_name != "":
-            #         dns_name = ip.dns_name.strip().lower()
-            if ip.dns_name and ip.dns_name != "":
-                dns_name = ip.dns_name.strip().lower()
-    except Exception:
-        pass
+class TimeoutHTTPAdapter(HTTPAdapter):
+    def send(self, request, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = 15
+        return super().send(request, **kwargs)
 
-    return dns_name
+
+def parse_args(description: str, *, sync: bool = False) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=description)
+    selector = parser.add_mutually_exclusive_group(required=True)
+    selector.add_argument("--site", help="Site whose tenants to process")
+    selector.add_argument("--tenant", help="Tenant to process")
+    parser.add_argument("--dry-run", action="store_true", help="Print planned DNS changes without applying them")
+    parser.add_argument("--dummy", help="Override the DNS server (requires --tenant)")
+    if sync:
+        parser.add_argument("--dump-hosts", action="store_true", help="Dump records to a hosts file")
+        parser.add_argument("--hosts-output", type=Path, help="Path to the hosts file")
+
+    args = parser.parse_args()
+    if args.dummy and not args.tenant:
+        parser.error("--dummy requires --tenant")
+    if sync and args.dump_hosts and args.hosts_output is None:
+        parser.error("--dump-hosts requires --hosts-output")
+    return args
+
+
+def run(description, reconcile, *, sync=False) -> int:
+    args = parse_args(description, sync=sync)
+    logging.config.fileConfig(Path(__file__).with_name("dns_logger.conf"), disable_existing_loggers=False)
+    os.environ["CPNR_USERNAME"] = CLEUCreds.CPNR_USERNAME
+    os.environ["CPNR_PASSWORD"] = CLEUCreds.CPNR_PASSWORD
+    with lock_cpnr_sync(), requests.Session() as session:
+        adapter = TimeoutHTTPAdapter()
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        pnb = pynetbox.api(C.NETBOX_SERVER, token=CLEUCreds.NETBOX_API_TOKEN)
+        pnb.http_session = session
+
+        tenants = [
+            tenant
+            for tenant in pnb.tenancy.tenants.all()
+            if (args.tenant and tenant.name.casefold() == args.tenant.casefold())
+            or (args.site and tenant.group and str(tenant.group.parent).casefold() == args.site.casefold())
+        ]
+        if not tenants:
+            logger.error("⛔️ No NetBox tenants matched the requested selector")
+            return 1
+
+        server = args.dummy or C.DNS_SERVER
+        edns = ElementalDns(url=f"https://{server}:8443/")
+        domain = canonical_name(C.DNS_DOMAIN)
+        return reconcile(args, pnb, edns, tenants, domain)
+
+
+def canonical_name(name: str) -> str:
+    return name.strip().lower().rstrip(".") + "."
+
+
+def get_dns_name(ip: IpAddresses) -> str:
+    name = ip.dns_name
+    if ip.family.value == 4 and ip.assigned_object:
+        if ip.assigned_object_type == "virtualization.vminterface":
+            vm = ip.assigned_object.virtual_machine
+            if vm.primary_ip4 == ip:
+                name = vm.name
+        elif ip.assigned_object_type == "dcim.interface":
+            device = ip.assigned_object.device
+            if device.primary_ip4 == ip:
+                name = device.name
+    return (name or "").strip().lower()
 
 
 def construct_ipv6_address(ip: str) -> str:
-    """Construct an IPv6 address based on addressing rules.
-
-    Args:
-        :ip str: IPv4 address to use as a base
-
-    Returns:
-        :str: Generated IPv6 address
-    """
     hextets = C.IPV6_PREFIX.split(":")
     hextet = 0
     octets = ip.split(".")
-    if C.VLAN_OCTET > -1:
-        if C.VLAN_OCTET == C.IDF_OCTET:
-            raise ValueError("VLAN octet cannot be the same as IDF octet")
-
-        if C.VLAN_OCTET == 2:
-            hextet |= int(octets[C.VLAN_OCTET - 1]) << 8
-        else:
-            hextet |= int(octets[C.VLAN_OCTET - 1])
-
-    if C.IDF_OCTET > -1:
-        if C.IDF_OCTET == 2:
-            hextet |= int(octets[C.IDF_OCTET - 1]) << 8
-        else:
-            hextet |= int(octets[C.IDF_OCTET - 1])
-
+    if C.VLAN_OCTET > -1 and C.VLAN_OCTET == C.IDF_OCTET:
+        raise ValueError("VLAN octet cannot be the same as IDF octet")
+    for index in (C.VLAN_OCTET, C.IDF_OCTET):
+        if index > -1:
+            hextet |= int(octets[index - 1]) << (8 if index == 2 else 0)
     hextets[-2] = format(hextet, "x")
-    # Re-add the last element.
-    hextets.append("")
-    hextets[-1] = format(int(octets[-1]), "x")
-
+    hextets.append(format(int(octets[-1]), "x"))
     return ":".join(hextets)
 
 
 def get_ipv6_address(ip: IpAddresses) -> str | None:
-    """Retrieve an IPv6 address for a given IPv4 address.
-
-    Args:
-        :ip IpAddresses: NetBox IP address to check
-
-    Returns:
-        :str: Corresponding IPv6 address or None if no assigned object
-    """
     if ip.family.value != 4:
         return None
-
-    ipv6_addr = None
-
     if ip.assigned_object:
-        atype = ip.assigned_object_type
-        aobj = ip.assigned_object
-        if atype == "virtualization.vminterface":
-            if aobj.virtual_machine.primary_ip6 and aobj.virtual_machine.primary_ip6 != "":
-                ipv6_addr = aobj.virtual_machine.primary_ip6.address.split("/")[0]
-        elif atype == "dcim.interface":
-            if aobj.device.primary_ip6 and aobj.device.primary_ip6 != "":
-                ipv6_addr = aobj.device.primary_ip6.address.split("/")[0]
-
-    if not ipv6_addr and ip.custom_fields.get("v6_based_on_v4"):
-        ip_addr = ip.address.split("/")[0]
-        ipv6_addr = construct_ipv6_address(ip_addr)
-
-    return ipv6_addr
+        assigned = ip.assigned_object
+        if ip.assigned_object_type == "virtualization.vminterface" and assigned.virtual_machine.primary_ip6:
+            return assigned.virtual_machine.primary_ip6.address.split("/")[0]
+        if ip.assigned_object_type == "dcim.interface" and assigned.device.primary_ip6:
+            return assigned.device.primary_ip6.address.split("/")[0]
+    if ip.custom_fields.get("v6_based_on_v4"):
+        return construct_ipv6_address(ip.address.split("/")[0])
+    return None
 
 
-def check_ptr(ptr: cpnr.models.model.Record, rzone: str, deletes: list, primary_domain: str) -> None:
-    """Check if a current PTR record is good.
-
-    Args:
-        :ptr cpnr.models.model.Record: PTR record to check
-        :rzone str: Reverse zone name
-        :deletes list: List to add to if the record needs to be deleted
-        :primary_domain str: Primary domain name for the A record
-    """
-    if (ptr.name, rzone) not in deletes:
-        deletes.append((ptr.name, rzone))
-        # Delete the old A record, too.
-        for rr in ptr.rrList["CCMRRItem"]:
-            if rr["rrType"] == "PTR":
-                host_name = rr["rdata"].split(".")[0]
-                if (host_name, primary_domain) not in deletes:
-                    deletes.append((host_name, primary_domain))
-
-
-def find_old_ptrs(addr_list: list, old_ptrs: list) -> None:
-    """Find all old PTRs and add to a list.
-
-    Args:
-        :addr_list list: List of addresses to process
-        :old_ptrs list: List of old PTR records to append
-    """
-    for addr in addr_list:
-        rzn = get_reverse_zone(addr, C.IPV6_PREFIX_SIZE, C.REVERSE_ZONE_MAP)
-        ptrn = re.sub(rf"\.{rzn}", "", ipaddress.ip_address(addr).reverse_pointer + ".")
-        old_ptrs.append((ptrn, rzn))
-
-
-def check_record(ip: IpAddresses, primary_domain: str, edns: ElementalDns, pnb: pynetbox.api, wip_records: DnsRecords) -> None:
-    """Check to see if a given NetBox IP object needs DNS updates.
-
-    Args:
-        :ip IpAddresses: NetBox IP address object to check
-        :primary_domain str: Primary domain name for the records for the IP/host with trailing '.'
-        :edns ElementalDns: ElementalDns object representing the auth DNS for the primary_domain
-        :pnb pynetbox.api: Pynetbox API object for querying
-        :wip_records DnsRecords: Object to hold the results of the function
-    """
+def desired_host(ip: IpAddresses, tenant_id: int, domain: str) -> Host | None:
     if ip.family.value == 6 and ip.assigned_object:
-        # If this is an IPv6 address and it's assigned to an object, skip it.
-        # We will pick this up via the primary IPv4 address.
-        return
-
-    dns_name = get_dns_name(ip)
-
-    # If we don't have a name, then we have nothing to check.
-    if not dns_name:
-        return
-
-    if not re.match(r"^[a-z0-9-]+$", dns_name):
-        logger.warning(f"⛔️ Invalid DNS name {dns_name} for IP {ip.address}")
-        return
-
-    ip_address = ip.address.split("/")[0]
-    rzone_name = get_reverse_zone(ip_address, C.IPV6_PREFIX_SIZE, C.REVERSE_ZONE_MAP)
-    # We have to filter out the rzone_name from the ptr_name.
-    ptr_name = re.sub(rf"\.{rzone_name}", "", ipaddress.ip_address(ip_address).reverse_pointer + ".")
-
-    old_ptrs = []
-
+        return None
+    name = get_dns_name(ip)
+    if not name:
+        return None
+    if not LABEL.fullmatch(name):
+        raise ValueError(f"Invalid DNS host label {name!r} for NetBox IP {ip.id}")
+    addresses = {str(ipaddress.ip_interface(ip.address).ip)}
+    ipv6 = get_ipv6_address(ip)
+    if ipv6:
+        addresses.add(str(ipaddress.IPv6Address(ipv6)))
     ttl = ip.custom_fields.get("dns_ttl")
-    if not ttl:
-        ttl = -1
+    if ttl == -1:
+        ttl = None
+    if ttl is not None and (type(ttl) is not int or not 0 <= ttl <= 2**31 - 1):
+        raise ValueError(f"Invalid DNS TTL {ttl!r} for NetBox IP {ip.id}")
+    return Host(name, domain, frozenset(addresses), ip, tenant_id, ttl)
+
+
+def split_owner(fqdn: str) -> tuple[str, str]:
+    name, _, domain = canonical_name(fqdn).partition(".")
+    if not domain or len(fqdn.rstrip(".")) > 253 or any(not LABEL.fullmatch(label) for label in (name, *domain[:-1].split("."))):
+        raise ValueError(f"Invalid DNS owner {fqdn!r}")
+    return name, domain
+
+
+def desired_aliases(host: Host) -> list[Alias]:
+    ip = host.ip
+    names = (ip.custom_fields.get("CNAMEs") or "").lower().split(",")
+    if ip.dns_name:
+        names.append(ip.dns_name.lower())
+    aliases = []
+    for fqdn in dedup_cnames(names, host.domain):
+        name, domain = split_owner(fqdn)
+        if fqdn != host.target:
+            aliases.append(Alias(name, domain, host))
+    return aliases
+
+
+def desired_records(pnb, tenants, domain: str) -> tuple[dict[str, Host], dict[str, Alias]]:
+    results: SimpleQueue[tuple[Host, list[Alias]]] = SimpleQueue()
+
+    def collect(ip, tenant_id):
+        host = desired_host(ip, tenant_id, domain)
+        if host:
+            results.put((host, desired_aliases(host)))
 
-    # Attempt to retrieve any specifically-assigned IPv6 addresses based on the assigned object (if any).
-    # If no IPv6 address exists, generate one using the current prefix and the addressing rules.
-    ipv6_addr = get_ipv6_address(ip)
-
-    # Get the current A record from DNS (if it exists)
-    current_host_record = edns.host.get(dns_name, zoneOrigin=primary_domain)
-    # Get the current PTR record from DNS (if it exists)
-    current_ptr_record = edns.rrset.get(ptr_name, zoneOrigin=rzone_name)
-
-    addresses = [ip_address]
-    v6_rzone_name = None
-    current_v6_ptr_record = None
-    if ipv6_addr:
-        addresses.append(ipv6_addr)
-        v6_rzone_name = get_reverse_zone(ipv6_addr, C.IPV6_PREFIX_SIZE, C.REVERSE_ZONE_MAP)
-        v6_ptr_name = re.sub(rf"\.{v6_rzone_name}", "", ipaddress.IPv6Address(ipv6_addr).reverse_pointer + ".")
-        current_v6_ptr_record = edns.rrset.get(v6_ptr_name, zoneOrigin=v6_rzone_name)
-
-    # Declare an A record for the current object.
-    a_record = ARecord(dns_name, addresses, primary_domain, ip, ttl, dns_name)
-
-    # Track whether or not we need a change
-    change_needed = False
-
-    if not current_host_record:
-        # An A record doesn't yet exist.
-        change_needed = True
-    else:
-        if ip.family.value == 4:
-            addr_list = current_host_record.addrs["stringItem"]
-        else:
-            addr_list = current_host_record.ip6AddressList["stringItem"]
-
-        if ip_address not in addr_list:
-            # An A record exists for the hostname but pointing to a different IP.  Remove it.
-            change_needed = True
-            # Also, remove the old PTR.
-            find_old_ptrs(addr_list, old_ptrs)
-
-            if ipv6_addr and current_host_record.get("ip6AddressList"):
-                find_old_ptrs(current_host_record.ip6AddressList["stringItem"], old_ptrs)
-        elif (
-            ipv6_addr
-            and (not current_host_record.get("ip6AddressList") or ipv6_addr not in current_host_record.ip6AddressList["stringItem"])
-        ) or (
-            not ipv6_addr
-            and ip.family.value == 4
-            and current_host_record.get("ip6AddressList")
-            and len(current_host_record.ip6AddressList["stringItem"]) > 0
-        ):
-            # The host record is missing its IPv6 address or it has a v6 address but shouldn't.
-            change_needed = True
-            if current_host_record.get("ip6AddressList"):
-                find_old_ptrs(current_host_record.ip6AddressList["stringItem"], old_ptrs)
-            find_old_ptrs(current_host_record.addrs["stringItem"], old_ptrs)
-        else:
-            # Check if we have a TXT meta-record.  If this does not exist the existing host record will be removed and a new one added
-            change_needed = check_txt_record(current_host_record, ip, edns)
-
-    if current_ptr_record:
-        found_match = False
-        for rr in current_ptr_record.rrList["CCMRRItem"]:
-            if rr["rrType"] == "PTR" and rr["rdata"] == f"{dns_name}.{primary_domain}":
-                found_match = True
-                break
-
-        if not found_match:
-            change_needed = True
-    else:
-        change_needed = True
-
-    if current_v6_ptr_record:
-        found_match = False
-        for rr in current_v6_ptr_record.rrList["CCMRRItem"]:
-            if rr["rrType"] == "PTR" and rr["rdata"] == f"{dns_name}.{primary_domain}":
-                found_match = True
-                break
-
-        if not found_match:
-            change_needed = True
-    elif ipv6_addr:
-        change_needed = True
-
-    wip_records.lock.acquire()
-
-    if change_needed:
-        # If a change is required in the A/PTR records, mark the old records for removal and add
-        # the new records.
-
-        if current_host_record:
-            if (current_host_record.name, primary_domain) not in wip_records.deletes:
-                wip_records.deletes.append((current_host_record.name, primary_domain))
-            # Cleanup the old PTRs, too.
-            for old_ptr in old_ptrs:
-                if old_ptr not in wip_records.deletes:
-                    wip_records.deletes.append(old_ptr)
-
-        if current_ptr_record:
-            check_ptr(current_ptr_record, rzone_name, wip_records.deletes, primary_domain)
-
-        if current_v6_ptr_record:
-            check_ptr(current_v6_ptr_record, v6_rzone_name, wip_records.deletes, primary_domain)
-
-        wip_records.creates.append(a_record)
-
-    # Add the record to the overall list of records.
-    wip_records.all.append(a_record)
-
-    wip_records.lock.release()
-
-    # Process any CNAMEs that may exist for this record.
-    check_cnames(ip=ip, dns_name=dns_name, primary_domain=primary_domain, a_record=a_record, edns=edns, wip_records=wip_records)
-
-
-def check_cnames(
-    ip: IpAddresses, dns_name: str, primary_domain: str, a_record: ARecord, edns: ElementalDns, wip_records: DnsRecords
-) -> None:
-    """Determine CNAME records to create/delete.
-
-    Args:
-        :ip IpAddresses: IP address object to check
-        :dns_name str: Main hostname of the record
-        :primary_domain str: Primary domain name of the record
-        :a_record ARecord: A record object to link CNAMEs to
-        :edns ElementalDns: ElementalDns object for DNS queries
-        :wip_records DnsRecords: DnsRecords object to hold the results
-    """
-
-    cnames = ip.custom_fields.get("CNAMEs")
-    ttl = ip.custom_fields.get("dns_ttl")
-    if not cnames:
-        cnames = ""
-    else:
-        cnames = cnames.lower().strip()
-
-    primary_cname = ""
-    # Add the IP's DNS Name as a CNAME if it is unique.
-    if ip.dns_name and ip.dns_name != "" and ip.dns_name.strip().lower() != dns_name:
-        primary_cname = ip.dns_name.strip().lower()
-
-    if cnames == "" and primary_cname != "":
-        cnames = primary_cname
-    elif primary_cname != "":
-        cnames += f",{primary_cname}"
-
-    if cnames != "":
-        cname_list = dedup_cnames(cnames.split(","), primary_domain)
-        for cname in cname_list:
-            current_domain = ".".join(cname.split(".")[1:])
-            alias = cname.split(".")[0]
-            cname_record = CNAMERecord(alias, current_domain, a_record, ttl, alias)
-
-            current_cname_record = get_cname_record(alias, current_domain, edns)
-
-            wip_records.lock.acquire()
-            wip_records.all.append(cname_record)
-
-            if not current_cname_record:
-                # There isn't a CNAME already, so add a new CNAME record.
-                wip_records.creates.append(cname_record)
-            else:
-                found_match = False
-                for rr in current_cname_record.rrList["CCMRRItem"]:
-                    if rr["rrType"] == "CNAME" and rr["rdata"] == f"{dns_name}.{primary_domain}":
-                        # The existing CNAME record points to the correct A record, so we don't need a change.
-                        found_match = True
-                        break
-
-                if not found_match:
-                    # CNAME exists but was not consistent, so remove the old one and add a new one.
-                    if (current_cname_record.name, current_cname_record.zoneOrigin) not in wip_records.deletes:
-                        wip_records.deletes.append((current_cname_record.name, current_cname_record.zoneOrigin))
-
-                    wip_records.creates.append(cname_record)
-
-            wip_records.lock.release()
-            # Note: This code will leave stale CNAMEs (i.e., CNAMEs that point to non-existent hosts or CNAMEs that
-            # are no longer used).  Those will be cleaned up by another script.
-
-
-def check_txt_record(current_host_record: cpnr.models.model.Record, ip: IpAddresses, edns: ElementalDns) -> bool:
-    rrs = edns.rrset.get(current_host_record.name, zoneOrigin=current_host_record.zoneOrigin)
-    rdata = get_txt_record(ip)
-
-    change_needed = True
-    if rrs:
-        # This SHOULD always be true
-        for rr in rrs.rrList["CCMRRItem"]:
-            if rr["rrType"] == "TXT":
-                if rr["rdata"] == rdata:
-                    change_needed = False
-                else:
-                    logger.debug(
-                        f"TXT record for {current_host_record.name} in domain {current_host_record.zoneOrigin} exists, but it is "
-                        f"'{rr['rdata']}' and it should be '{rdata}'"
-                    )
-
-                break
-
-    return change_needed
-
-
-def print_records(wip_records: DnsRecords, primary_domain: str, tenant: Record) -> None:
-    """Print the records to be processed.
-
-    Args:
-        :wip_records DnsRecords: DnsRecords object containing the records to process
-        :primary_domain str: Primary domain to append when needed
-        :tenant Record: A NetBox Tenant for which this DNS record applies
-    """
-    print(f"DNS records to be deleted for tenant {tenant.name} ({len(wip_records.deletes)} records):")
-    for rec in wip_records.deletes:
-        print(f"\t{Fore.RED}DELETE{Style.RESET_ALL} {rec[0]}.{rec[1]}")
-
-    print(f"DNS records to be created for tenant {tenant.name} ({len(wip_records.creates)} records):")
-    for rec in wip_records.creates:
-        if isinstance(rec, ARecord):
-            for ip in rec.ips:
-                print(f"\t{Fore.GREEN}CREATE{Style.RESET_ALL} [A] {rec.hostname}.{primary_domain} : {ip}")
-                print(
-                    f"\t{Fore.GREEN}CREATE{Style.RESET_ALL} [PTR] {ipaddress.ip_address(ip).reverse_pointer + '.'} ==> {rec.hostname}.{primary_domain}"
-                )
-            print(f"\t{Fore.GREEN}CREATE{Style.RESET_ALL} [TXT] {rec.hostname}.{primary_domain} : {get_txt_record(rec.nb_record)}")
-        elif isinstance(rec, CNAMERecord):
-            print(f"\t{Fore.GREEN}CREATE{Style.RESET_ALL} [CNAME] {rec.alias}.{rec.domain} ==> {rec.host.hostname}.{rec.host.domain}")
-        elif isinstance(rec, PTRRecord):
-            print(f"\t{Fore.GREEN}CREATE{Style.RESET_ALL} [PTR] {rec.rev_ip}.{rec.rzone} ==> {rec.hostname}")
-
-
-# def delete_txt_record(name: str, domain: str, edns: ElementalDns) -> None:
-#     """Delete a TXT record associated with an A record.
-
-#     Args:
-#         :name str: Name of the record to delete
-#         :domain str: Domain name where the record should be added
-#         :edns ElementalDns: ElementalDns object to use
-#     """
-#     rrs = edns.rrset.get(name, zoneOrigin=domain)
-#     if rrs:
-#         if len(rrs.rrList["CCMRRItem"]) == 1 and rrs.rrList["CCMRRItem"][0]["rrType"] == "TXT":
-#             rrs.delete()
-#             logger.info(f"🧼 Deleted TXT record for {name} in domain {domain}")
-#         else:
-#             rrList = []
-#             changed = False
-#             for rr in rrs.rrList["CCMRRItem"]:
-#                 if rr["rrType"] != "TXT":
-#                     rrList.append(rr)
-#                 else:
-#                     logger.info(f"🧼 Removing TXT record from RRSet for {name} in domain {domain}")
-#                     changed = True
-
-#             if changed:
-#                 rrs.rrList["CCMRRItem"] = rrList
-#                 rrs.save()
-
-
-def delete_record(cpnr_record: Tuple, primary_domain: str, edns: ElementalDns) -> None:
-    """Delete a record from CPNR.
-
-    Args:
-        :cpnr_record Tuple: CPNR record to delete in a Tuple of (name, domain) format
-        :primary_domain str: Primary DNS domain
-        :edns ElementalDns: ElementalDns object of the auth DNS server
-    """
-    global EDNS_MODIFIED
-
-    name = cpnr_record[0]
-    domain = cpnr_record[1]
-
-    # Build an RRSet to delete.
-    rrs = edns.rrset.get(name, zoneOrigin=domain)
-    if rrs:
-        try:
-            rrs.delete()
-        except RequestError as e:
-            if e.req.status_code != 404:
-                # We may end up deleting the same record twice.
-                # If it's already gone, don't complain.
-                raise
-        else:
-            logger.info(f"🧼 Successfully deleted record set for {name}.{domain}")
-            EDNS_MODIFIED = True
-
-    host = edns.host.get(name, zoneOrigin=domain)
-    if host:
-        try:
-            host.delete()
-        except RequestError as e:
-            if e.req.status_code != 404:
-                # We may end up deleting the same record twice.
-                # If it's already gone, don't complain.
-                raise
-        else:
-            logger.info(f"🧼 Successfully deleted host for {name}.{domain}")
-            EDNS_MODIFIED = True
-
-
-def add_record(record: Union[ARecord, CNAMERecord, PTRRecord], primary_domain: str, edns: ElementalDns) -> None:
-    """Add a new DNS record to CPNR.
-
-    Args:
-        :cpnr_record Record: Record to add
-        :primary_domain str: Primary domain name to add if the record doesn't contain it
-        :edns ElementalDns: ElementalDns object to use for adding the record
-        :dac DAC: DNS as code object
-    """
-    global EDNS_MODIFIED
-
-    cpnr_record = {}
-
-    if isinstance(record, ARecord):
-        cpnr_record["name"] = record.hostname
-        for ip in record.ips:
-            if "." in ip:
-                if "addrs" not in cpnr_record:
-                    cpnr_record["addrs"] = {"stringItem": []}
-                cpnr_record["addrs"]["stringItem"].append(ip)
-            else:
-                if "ip6AddressList" not in cpnr_record:
-                    cpnr_record["ip6AddressList"] = {"stringItem": []}
-                cpnr_record["ip6AddressList"]["stringItem"].append(ip)
-        cpnr_record["zoneOrigin"] = primary_domain
-        cpnr_record["createPtrRecords"] = True
-        txt_record = get_txt_record(record.nb_record)
-
-        edns.host.add(**cpnr_record)
-        logger.info(f"🎨 Successfully created record for host {record.hostname} : {record.ips}")
-        rrs = edns.rrset.get(record.hostname, zoneOrigin=primary_domain)
-        rrs.rrList["CCMRRItem"].append({"rdata": txt_record, "rrClass": "IN", "rrType": "TXT"})
-        if record.ttl > -1:
-            for rr in rrs.rrList["CCMRRItem"]:
-                rr["ttl"] = record.ttl
-
-            for ip in record.ips:
-                rzn = get_reverse_zone(ip, C.IPV6_PREFIX_SIZE, C.REVERSE_ZONE_MAP)
-                ptr_name = re.sub(rf"\.{rzn}", "", ipaddress.ip_address(ip).reverse_pointer + ".")
-
-                ptr_rrs = edns.rrset.get(ptr_name, zoneOrigin=rzn)
-                if ptr_rrs:
-                    for rr in ptr_rrs.rrList["CCMRRItem"]:
-                        rr["ttl"] = record.ttl
-
-                    ptr_rrs.save()
-
-        rrs.save()
-        logger.info(f"🎨 Successfully created TXT meta-record for host {record.hostname} in domain {primary_domain}")
-        EDNS_MODIFIED = True
-    elif isinstance(record, CNAMERecord):
-        curr_edns = edns
-        cpnr_record["name"] = record.alias
-        cpnr_record["zoneOrigin"] = record.domain
-        target = f"{record.host.hostname}.{record.host.domain}"
-        cpnr_record["rrList"] = {"CCMRRItem": [{"rdata": target, "rrClass": "IN", "rrType": "CNAME", "ttl": record.ttl}]}
-
-        curr_edns.rrset.add(**cpnr_record)
-        logger.info(f"🎨 Successfully created CNAME record in domain {record.domain} for alias {record.alias} ==> {target}")
-        EDNS_MODIFIED = True
-    else:
-        # PTR records are not created by themselves for the moment.
-        logger.warning(f"⛔️ Unexpected record of type {type(record)}")
-
-
-def dump_hosts(records: list[Union[ARecord, CNAMERecord, PTRRecord]], primary_domain: str, output_file: str) -> None:
-    """Dump the A and CNAME records to a hosts-like file
-
-    Args:
-        :records list: List of records to dump
-        :primary_domain str: Primary domain name to add if the record doesn't contain it
-        :output_file str: Path to the output file
-    """
-    aliases = {}
-    hosts = {}
-    for record in records:
-        if isinstance(record, PTRRecord):
-            continue
-
-        if isinstance(record, ARecord):
-            fqdn = f"{record.hostname}.{primary_domain}"
-            for ip in record.ips:
-                hosts[ip] = fqdn
-            if fqdn not in aliases:
-                aliases[fqdn] = [fqdn, record.hostname]
-            else:
-                aliases[fqdn] += [fqdn, record.hostname]
-        elif isinstance(record, CNAMERecord):
-            fqdn = f"{record.host.hostname}.{record.host.domain}"
-            if fqdn not in aliases:
-                aliases[fqdn] = [f"{record.alias}.{record.domain}"]
-            else:
-                aliases[fqdn].append(f"{record.alias}.{record.domain}")
-
-    with open(output_file, "a") as fd:
-        for ip, hname in hosts.items():
-            fd.write(f"{ip}\t{' '.join(aliases[hname])}\n")
-
-
-def parse_args() -> object:
-    """Parse any command line arguments.
-
-    Returns:
-        :object: Object representing the arguments passed
-    """
-    parser = argparse.ArgumentParser(prog=sys.argv[0], description="Sync NetBox elements to CPNR")
-    parser.add_argument(
-        "--site",
-        metavar="<SITE>",
-        help="Site to sync",
-        required=False,
-    )
-    parser.add_argument(
-        "--tenant",
-        metavar="<TENANT>",
-        help="Tenant to sync",
-        required=False,
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Do a dry-run (no changes made)",
-        required=False,
-    )
-    parser.add_argument(
-        "--dummy", metavar="<DUMMY SERVER>", help="Override main DNS server with a dummy server (only used with --tenant", required=False
-    )
-    parser.add_argument("--dump-hosts", action="store_true", help="Dump records to a hosts file", required=False)
-    parser.add_argument("--hosts-output", metavar="<OUTPUT_FILE>", help="Path to file to dump host records", required=False)
-
-    args = parser.parse_args()
-
-    if args.site and args.tenant:
-        print("Only one of --site or --tenant can be given")
-        exit(1)
-
-    if not args.site and not args.tenant:
-        print("One of --site or --tenant must be provided")
-        exit(1)
-
-    if args.dummy and not args.tenant:
-        print("--dummy requires --tenant")
-        exit(1)
-
-    if args.dump_hosts and not args.hosts_output:
-        print("A hosts output file must be specified")
-        exit(1)
-
-    return args
-
-
-def main():
-    os.environ["CPNR_USERNAME"] = CLEUCreds.CPNR_USERNAME
-    os.environ["CPNR_PASSWORD"] = CLEUCreds.CPNR_PASSWORD
-
-    args = parse_args()
-
-    if args.site:
-        lower_site = args.site.lower()
-    if args.tenant:
-        lower_tenant = args.tenant.lower()
-
-    class TimeoutHTTPAdapter(HTTPAdapter):
-        def __init__(self, timeout=15, *args, **kwargs):
-            self.timeout = timeout
-            super().__init__(*args, **kwargs)
-
-        def send(self, request, **kwargs):
-            kwargs["timeout"] = kwargs.get("timeout") or self.timeout
-            return super().send(request, **kwargs)
-
-    session = requests.Session()
-    adapter = TimeoutHTTPAdapter(timeout=15)
-    session.mount("http://", adapter)
-    session.mount("https://", adapter)
-
-    pnb = pynetbox.api(
-        C.NETBOX_SERVER,
-        token=CLEUCreds.NETBOX_API_TOKEN,
-    )
-    pnb.http_session = session
-    # pnb.http_session.verify = False
-
-    if args.dump_hosts:
-        with open(args.hosts_output, "w") as fd:
-            fd.truncate()
-
-    # 1. Get a list of all tenants.  If we work tenant-by-tenant, we will likely remain connected
-    #    to the same DNS server.
-    tenants = pnb.tenancy.tenants.all()
     for tenant in tenants:
-        if args.site and str(tenant.group.parent).lower() != lower_site:
-            continue
+        ips = pnb.ipam.ip_addresses.filter(tenant_id=tenant.id)
+        if not launch_parallel_task(collect, "read desired DNS records", ips, "id", 20, True, tenant.id):
+            raise RuntimeError(f"Could not build a complete DNS plan for tenant {tenant.name}")
 
-        if args.tenant and tenant.name.lower() != lower_tenant:
-            continue
+    hosts: dict[str, Host] = {}
+    aliases: dict[str, Alias] = {}
+    addresses: dict[str, str] = {}
+    for host, host_aliases in drain(results):
+        if host.target in hosts:
+            raise ValueError(f"Multiple NetBox IPs claim DNS host {host.target}")
+        hosts[host.target] = host
+        for address in host.addresses:
+            if address in addresses:
+                raise ValueError(f"Address {address} is claimed by {addresses[address]} and {host.target}")
+            addresses[address] = host.target
+        for alias in host_aliases:
+            if alias.owner in aliases:
+                raise ValueError(f"Multiple NetBox IPs claim DNS alias {alias.owner}")
+            aliases[alias.owner] = alias
+    if conflicts := hosts.keys() & aliases.keys():
+        raise ValueError(f"DNS names are configured as both hosts and aliases: {', '.join(sorted(conflicts))}")
+    return hosts, aliases
 
-        primary_domain = C.DNS_DOMAIN + "."
 
-        edns = ElementalDns(url=f"https://{C.DNS_SERVER}:8443/")
-        ecdnses = C.CDNS_SERVERS
+def drain(queue: SimpleQueue[RecordT]) -> Iterable[RecordT]:
+    while True:
+        try:
+            yield queue.get_nowait()
+        except Empty:
+            return
 
-        # 2. Get all IP addresses for the tenant.
-        ip_addresses = list(pnb.ipam.ip_addresses.filter(tenant_id=tenant.id))
-        if len(ip_addresses) == 0:
-            continue
 
-        wip_records = DnsRecords()
+def items(rrset: Record | None) -> list[dict]:
+    return rrset.rrList["CCMRRItem"] if rrset is not None else []
 
-        # 3. Use thread pools to obtain a list of records to delete then create (updates are done as a delete+create).
-        launch_parallel_task(
-            check_record, "check DNS record(s)", ip_addresses, "address", 20, False, primary_domain, edns, pnb, wip_records
+
+def protected_name(name: str, domain: str) -> bool:
+    return name.lower() in {"@", domain, domain.rstrip("."), C.PRIMARY_DNS.lower(), C.SECONDARY_DNS.lower()}
+
+
+def protected_host(rrset: Record | None) -> bool:
+    for rr in items(rrset):
+        if rr["rrType"] == "TXT":
+            value = rr["rdata"].strip('"')
+            if value.split(maxsplit=1)[:1] == ["v=_static"] or DDNS_HARDWARE_ID.fullmatch(value):
+                return True
+    return False
+
+
+def netbox_txt(rr: dict) -> bool:
+    return rr["rrType"] == "TXT" and rr["rdata"].strip('"').split(maxsplit=1)[:1] == ["v=_netbox"]
+
+
+def get_txt_record(host: Host) -> str:
+    ip = host.ip
+    result = "v=_netbox "
+    if ip.assigned_object_type == "virtualization.vminterface":
+        vm = ip.assigned_object.virtual_machine
+        result += f"url={vm.serialize()['url']} type=vm id={vm.id} ip_id={ip.id}"
+    elif ip.assigned_object_type == "dcim.interface":
+        device = ip.assigned_object.device
+        result += f"url={device.serialize()['url']} type=device id={device.id} ip_id={ip.id}"
+    else:
+        result += f"ip_id={ip.id} type=ip"
+    return f'"{result} tenant_id={host.tenant_id}"'
+
+
+def host_addresses(host: Record) -> frozenset[str]:
+    return frozenset(
+        str(ipaddress.ip_address(address))
+        for field in ("addrs", "ip6AddressList")
+        for address in (host.get(field) or {}).get("stringItem", [])
+    )
+
+
+def reverse_zones() -> set[str]:
+    return {canonical_name(zone) for zone in C.REVERSE_ZONE_MAP.values()}
+
+
+def ptr_location(address: str, zones: set[str]) -> tuple[str, str] | None:
+    pointer = ipaddress.ip_address(address).reverse_pointer + "."
+    for zone in sorted(zones, key=len, reverse=True):
+        if pointer == zone:
+            return "@", zone
+        if pointer.endswith("." + zone):
+            return pointer.removesuffix("." + zone), zone
+    return None
+
+
+def matching_ptrs(rrset: Record | None, target: str) -> list[dict]:
+    return [rr for rr in items(rrset) if rr["rrType"] == "PTR" and canonical_name(rr["rdata"]) == target]
+
+
+def make_rr(kind: str, value: str, ttl: int | None = None) -> dict:
+    rr = {"rrType": kind, "rrClass": "IN", "rdata": value}
+    if ttl is not None:
+        rr["ttl"] = ttl
+    return rr
+
+
+def add_rrset(edns, name, zone, rr):
+    return edns.rrset.add(name=name, zoneOrigin=zone, rrList={"CCMRRItem": [rr]})
+
+
+def save_rrset(rrset, records):
+    rrset.rrList["CCMRRItem"] = records
+    rrset.save()
+
+
+def plan_ptr(edns, address: str, host: Host) -> Change | None:
+    location = ptr_location(address, reverse_zones())
+    if location is None:
+        logger.warning("⛔️ No configured reverse zone for %s; skipping its PTR", address)
+        return None
+    name, zone = location
+    rrset = edns.rrset.get(name, zoneOrigin=zone)
+    value = make_rr("PTR", host.target, host.ttl)
+    if rrset is None:
+        return Change(f"CREATE PTR {name}.{zone} -> {host.target}", lambda: add_rrset(edns, name, zone, value))
+    owned = matching_ptrs(rrset, host.target)
+    if not owned:
+        if any(rr["rrType"] == "CNAME" for rr in items(rrset)):
+            logger.warning("⛔️ Keeping reverse CNAME for %s; cannot add PTR to %s", address, host.target)
+            return None
+        return Change(f"CREATE PTR {name}.{zone} -> {host.target}", lambda: save_rrset(rrset, [*items(rrset), value]))
+    if host.ttl is not None and any(rr.get("ttl") != host.ttl for rr in owned):
+        return Change(
+            f"UPDATE PTR TTL {name}.{zone}",
+            lambda: save_rrset(rrset, [dict(rr, ttl=host.ttl) if rr in owned else rr for rr in items(rrset)]),
         )
+    return None
 
-        # 4. If desired, dump all hosts to a file.
-        if args.dump_hosts:
-            dump_hosts(wip_records.all, primary_domain, args.hosts_output)
 
-        # 5. If doing a dry-run, only print out the changes.
-        if args.dry_run:
-            print_records(wip_records, primary_domain, tenant)
+def host_fields(host: Host) -> dict:
+    addresses = {"addrs": {"stringItem": []}, "ip6AddressList": {"stringItem": []}}
+    for address in sorted(host.addresses):
+        field = "addrs" if ipaddress.ip_address(address).version == 4 else "ip6AddressList"
+        addresses[field]["stringItem"].append(address)
+    return addresses
+
+
+def plan_host(edns, host: Host) -> list[Change] | None:
+    current = edns.host.get(host.name, zoneOrigin=host.domain)
+    forward = edns.rrset.get(host.name, zoneOrigin=host.domain)
+    if protected_name(host.name, host.domain) or protected_host(forward):
+        logger.debug("Keeping protected host %s", host.target)
+        return None
+    if any(rr["rrType"] == "CNAME" for rr in items(forward)):
+        logger.warning("⛔️ Keeping existing CNAME at %s; run cleanup before retrying sync", host.target)
+        return None
+
+    current_addresses = host_addresses(current) if current is not None else frozenset()
+    address_rrs = {str(ipaddress.ip_address(rr["rdata"])) for rr in items(forward) if rr["rrType"] in ("A", "AAAA")}
+    new_txt = get_txt_record(host)
+    old_txts = [rr for rr in items(forward) if netbox_txt(rr)]
+    old_txt = old_txts[0] if old_txts else None
+    ttl_drift = host.ttl is not None and any(
+        rr.get("ttl") != host.ttl for rr in items(forward) if rr["rrType"] in ("A", "AAAA") or netbox_txt(rr)
+    )
+    changes = []
+    if (
+        (current is not None and current_addresses != host.addresses)
+        or address_rrs != host.addresses
+        or [rr["rdata"] for rr in old_txts] != [new_txt]
+        or ttl_drift
+    ):
+
+        def update_host():
+            if current is None and forward is None:
+                fields = {key: value for key, value in host_fields(host).items() if value["stringItem"]}
+                edns.host.add(name=host.name, zoneOrigin=host.domain, createPtrRecords=False, **fields)
+            elif current is not None and current_addresses != host.addresses:
+                for field, value in host_fields(host).items():
+                    setattr(current, field, value)
+                current.createPtrRecords = False
+                current.save()
+
+            rrset = edns.rrset.get(host.name, zoneOrigin=host.domain)
+            if rrset is None:
+                raise RuntimeError(f"Cannot update TXT metadata: no RRSet for {host.target}")
+            records = []
+            existing = {}
+            for rr in items(rrset):
+                if netbox_txt(rr):
+                    continue
+                if rr["rrType"] in ("A", "AAAA"):
+                    existing[str(ipaddress.ip_address(rr["rdata"]))] = rr
+                else:
+                    records.append(rr)
+            for address in sorted(host.addresses):
+                if address in existing:
+                    rr = existing[address]
+                    records.append(dict(rr, ttl=host.ttl) if host.ttl is not None else rr)
+                else:
+                    kind = "A" if ipaddress.ip_address(address).version == 4 else "AAAA"
+                    records.append(make_rr(kind, address, host.ttl))
+            txt_ttl = host.ttl if host.ttl is not None or old_txt is None else old_txt.get("ttl")
+            records.append(make_rr("TXT", new_txt, txt_ttl))
+            save_rrset(rrset, records)
+
+        action = "CREATE" if current is None and forward is None else "UPDATE"
+        changes.append(Change(f"{action} host {host.target}: {', '.join(sorted(host.addresses))}", update_host))
+
+    for address in sorted(host.addresses):
+        if change := plan_ptr(edns, address, host):
+            changes.append(change)
+    return changes
+
+
+def plan_alias(edns, alias: Alias) -> list[Change]:
+    host = alias.host
+    current = edns.rrset.get(alias.name, zoneOrigin=alias.domain)
+    if protected_name(alias.name, alias.domain) or protected_host(current):
+        logger.debug("Keeping protected CNAME owner %s", alias.owner)
+        return []
+    if any(rr["rrType"] != "CNAME" for rr in items(current)):
+        logger.warning("⛔️ Keeping conflicting RRSet at CNAME owner %s", alias.owner)
+        return []
+
+    records = items(current)
+    target_changed = len(records) != 1 or canonical_name(records[0]["rdata"]) != host.target
+    if current is not None and alias.domain != host.domain and target_changed:
+        logger.warning("⛔️ Keeping conflicting CNAME outside the managed forward zone: %s", alias.owner)
+        return []
+    if not target_changed and (host.ttl is None or records[0].get("ttl") == host.ttl):
+        return []
+
+    def update_alias():
+        ttl = records[0].get("ttl") if host.ttl is None and records else host.ttl
+        record = make_rr("CNAME", host.target, ttl)
+        if current is None:
+            add_rrset(edns, alias.name, alias.domain, record)
+        else:
+            save_rrset(current, [record])
+
+    return [Change(f"{'CREATE' if current is None else 'UPDATE'} CNAME {alias.owner} -> {host.target}", update_alias)]
+
+
+def plan_changes(
+    records: Iterable[RecordT],
+    planner: Callable[[ElementalDns, RecordT], list[Change] | None],
+    edns: ElementalDns,
+    *,
+    skipped: SimpleQueue[RecordT] | None = None,
+) -> list[list[Change]]:
+    results: SimpleQueue[list[Change]] = SimpleQueue()
+
+    def collect(record):
+        changes = planner(edns, record)
+        if changes:
+            results.put(changes)
+        elif changes is None and skipped is not None:
+            skipped.put(record)
+
+    if not launch_parallel_task(collect, "plan DNS changes", records, "name", 20, True):
+        raise RuntimeError("Could not build a complete DNS change plan")
+    return sorted(drain(results), key=lambda changes: changes[0].name)
+
+
+def apply_changes(args, edns, *phases) -> int:
+    if args.dry_run:
+        for phase in phases:
+            for changes in phase:
+                for change in changes:
+                    action, separator, detail = change.name.partition(" ")
+                    color = Fore.RED if action == "DELETE" else Fore.GREEN
+                    print(f"{color}{action}{Style.RESET_ALL}{separator}{detail}")
+        return 0
+
+    modified = False
+
+    def apply(changes):
+        for change in changes:
+            change.apply()
+            emoji = "🧼" if change.name.startswith("DELETE ") else "🎨"
+            logger.info("%s %s", emoji, change.name)
+
+    for phase in phases:
+        if not phase:
             continue
+        if not launch_parallel_task(apply, "apply DNS changes", phase, None, 20, True):
+            logger.error("⛔️ DNS changes may have been partially applied; remaining phases were not started")
+            return 1
+        modified = True
+    if modified:
+        restart_dns_servers(edns, [] if args.dummy else C.CDNS_SERVERS)
+    return 0
 
-        # 6. Process records to be deleted first.  Use thread pools again to parallelize this.
-        success = launch_parallel_task(delete_record, "delete DNS record", wip_records.deletes, None, 20, True, primary_domain, edns)
 
-        if not success:
-            break
+def dump_hosts(hosts: dict[str, Host], aliases: dict[str, Alias], output_file: Path) -> None:
+    names = {host.target: [host.target, host.name] for host in hosts.values()}
+    for alias in sorted(aliases.values(), key=lambda alias: alias.owner):
+        names[alias.host.target].append(alias.owner)
+    with output_file.open("w", encoding="utf-8") as fd:
+        for host in sorted(hosts.values(), key=lambda host: host.target):
+            for ip in sorted(host.addresses):
+                fd.write(f"{ip}\t{' '.join(names[host.target])}\n")
 
-        # 7. Process records to be added next.  Use thread pools again to parallelize this.
-        launch_parallel_task(add_record, "add DNS record", wip_records.creates, "_name", 20, False, primary_domain, edns)
 
-    # 7. Restart affected DNS servers.
-    if not args.dry_run:
-        # Technically nothing is modified in dry-run, but just to be safe.
-        if EDNS_MODIFIED:
-            restart_dns_servers(edns, ecdnses)
-            pass
+def reconcile(args, pnb, edns, tenants, domain) -> int:
+    hosts, aliases = desired_records(pnb, tenants, domain)
+    skipped: SimpleQueue[Host] = SimpleQueue()
+    host_changes = plan_changes(hosts.values(), plan_host, edns, skipped=skipped)
+    blocked = {host.target for host in drain(skipped)}
+    alias_changes = plan_changes((alias for alias in aliases.values() if alias.host.target not in blocked), plan_alias, edns)
+    if args.dump_hosts:
+        dump_hosts(hosts, aliases, args.hosts_output)
+    return apply_changes(args, edns, host_changes, alias_changes)
+
+
+def main() -> int:
+    return run("Sync NetBox elements to CPNR", reconcile, sync=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
