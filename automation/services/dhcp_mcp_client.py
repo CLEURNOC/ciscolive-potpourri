@@ -606,7 +606,6 @@ Key Instructions:
                                         meta={
                                             "username": person["username"],
                                             "email": person["from_email"],
-                                            "a3s/user": person["from_email"],
                                             "display_name": person.get("displayName") or person.get("nickName", ""),
                                             "thread_id": parent,
                                             "room_id": bot_state.room_id,
