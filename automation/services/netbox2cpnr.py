@@ -33,7 +33,7 @@ import logging.config
 import os
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from typing import TypeVar
@@ -64,6 +64,8 @@ class Host:
     ip: IpAddresses
     tenant_id: int
     ttl: int | None
+    forward_only: bool = False
+    legacy_alias_target: str | None = None
 
     @property
     def target(self) -> str:
@@ -145,8 +147,8 @@ def canonical_name(name: str) -> str:
     return name.strip().lower().rstrip(".") + "."
 
 
-def get_dns_name(ip: IpAddresses) -> str:
-    name = ip.dns_name
+def get_primary_dns_name(ip: IpAddresses) -> str:
+    name = ""
     if ip.family.value == 4 and ip.assigned_object:
         if ip.assigned_object_type == "virtualization.vminterface":
             vm = ip.assigned_object.virtual_machine
@@ -156,7 +158,7 @@ def get_dns_name(ip: IpAddresses) -> str:
             device = ip.assigned_object.device
             if device.primary_ip4 == ip:
                 name = device.name
-    return (name or "").strip().lower()
+    return name.strip().lower()
 
 
 def construct_ipv6_address(ip: str) -> str:
@@ -188,13 +190,10 @@ def get_ipv6_address(ip: IpAddresses) -> str | None:
 
 
 def desired_host(ip: IpAddresses, tenant_id: int, domain: str) -> Host | None:
-    if ip.family.value == 6 and ip.assigned_object:
-        return None
-    name = get_dns_name(ip)
+    name = get_primary_dns_name(ip) or (ip.dns_name or "").strip().lower()
     if not name:
         return None
-    if not LABEL.fullmatch(name):
-        raise ValueError(f"Invalid DNS host label {name!r} for NetBox IP {ip.id}")
+    name, domain = dns_name_owner(name, domain)
     addresses = {str(ipaddress.ip_interface(ip.address).ip)}
     ipv6 = get_ipv6_address(ip)
     if ipv6:
@@ -204,7 +203,7 @@ def desired_host(ip: IpAddresses, tenant_id: int, domain: str) -> Host | None:
         ttl = None
     if ttl is not None and (type(ttl) is not int or not 0 <= ttl <= 2**31 - 1):
         raise ValueError(f"Invalid DNS TTL {ttl!r} for NetBox IP {ip.id}")
-    return Host(name, domain, frozenset(addresses), ip, tenant_id, ttl)
+    return Host(name, domain, frozenset(addresses), ip, tenant_id, ttl, forward_only=ip.family.value == 6 and bool(ip.assigned_object))
 
 
 def split_owner(fqdn: str) -> tuple[str, str]:
@@ -214,11 +213,23 @@ def split_owner(fqdn: str) -> tuple[str, str]:
     return name, domain
 
 
+def dns_name_owner(name: str, domain: str) -> tuple[str, str]:
+    return split_owner(name if "." in name else f"{name}.{domain}")
+
+
+def additional_host(host: Host, domain: str) -> Host | None:
+    dns_name = (host.ip.dns_name or "").strip().lower()
+    if not dns_name:
+        return None
+    name, zone = dns_name_owner(dns_name, domain)
+    if (name, zone) == (host.name, host.domain):
+        return None
+    address = str(ipaddress.ip_interface(host.ip.address).ip)
+    return replace(host, name=name, domain=zone, addresses=frozenset({address}), forward_only=True, legacy_alias_target=host.target)
+
+
 def desired_aliases(host: Host) -> list[Alias]:
-    ip = host.ip
-    names = (ip.custom_fields.get("CNAMEs") or "").lower().split(",")
-    if ip.dns_name:
-        names.append(ip.dns_name.lower())
+    names = (host.ip.custom_fields.get("CNAMEs") or "").lower().split(",")
     aliases = []
     for fqdn in dedup_cnames(names, host.domain):
         name, domain = split_owner(fqdn)
@@ -228,12 +239,13 @@ def desired_aliases(host: Host) -> list[Alias]:
 
 
 def desired_records(pnb, tenants, domain: str) -> tuple[dict[str, Host], dict[str, Alias]]:
-    results: SimpleQueue[tuple[Host, list[Alias]]] = SimpleQueue()
+    results: SimpleQueue[tuple[Host, Host | None, list[Alias]]] = SimpleQueue()
 
     def collect(ip, tenant_id):
         host = desired_host(ip, tenant_id, domain)
         if host:
-            results.put((host, desired_aliases(host)))
+            secondary = additional_host(host, domain)
+            results.put((host, secondary, [alias for alias in desired_aliases(host) if not secondary or alias.owner != secondary.target]))
 
     for tenant in tenants:
         ips = pnb.ipam.ip_addresses.filter(tenant_id=tenant.id)
@@ -243,7 +255,10 @@ def desired_records(pnb, tenants, domain: str) -> tuple[dict[str, Host], dict[st
     hosts: dict[str, Host] = {}
     aliases: dict[str, Alias] = {}
     addresses: dict[str, str] = {}
-    for host, host_aliases in drain(results):
+    collected = list(drain(results))
+    for host, _, _ in collected:
+        if host.forward_only:
+            continue
         if host.target in hosts:
             raise ValueError(f"Multiple NetBox IPs claim DNS host {host.target}")
         hosts[host.target] = host
@@ -251,6 +266,21 @@ def desired_records(pnb, tenants, domain: str) -> tuple[dict[str, Host], dict[st
             if address in addresses:
                 raise ValueError(f"Address {address} is claimed by {addresses[address]} and {host.target}")
             addresses[address] = host.target
+    for host, secondary, host_aliases in sorted(collected, key=lambda entry: (entry[0].ip.family.value, entry[0].ip.id)):
+        for extra in (host if host.forward_only else None, secondary):
+            if extra is None:
+                continue
+            existing = hosts.get(extra.target)
+            if existing is None:
+                hosts[extra.target] = extra
+            elif existing.tenant_id != extra.tenant_id:
+                raise ValueError(f"Multiple NetBox tenants claim DNS host {extra.target}")
+            elif not extra.addresses <= existing.addresses:
+                old_families = {ipaddress.ip_address(address).version for address in existing.addresses}
+                new_families = {ipaddress.ip_address(address).version for address in extra.addresses}
+                if not existing.forward_only or not old_families.isdisjoint(new_families):
+                    raise ValueError(f"Multiple NetBox IPs claim DNS host {extra.target}")
+                hosts[extra.target] = replace(existing, addresses=existing.addresses | extra.addresses)
         for alias in host_aliases:
             if alias.owner in aliases:
                 raise ValueError(f"Multiple NetBox IPs claim DNS alias {alias.owner}")
@@ -449,8 +479,11 @@ def plan_host(edns, host: Host) -> list[Change] | None:
         logger.debug("Keeping protected host %s", host.target)
         return None
     if any(rr["rrType"] == "CNAME" for rr in items(forward)):
-        logger.warning("⛔️ Keeping existing CNAME at %s; run cleanup before retrying sync", host.target)
-        return None
+        if not host.legacy_alias_target or not all(
+            rr["rrType"] == "CNAME" and canonical_name(rr["rdata"]) == host.legacy_alias_target for rr in items(forward)
+        ):
+            logger.warning("⛔️ Keeping existing CNAME at %s; run cleanup before retrying sync", host.target)
+            return None
 
     current_addresses = host_addresses(current) if current is not None else frozenset()
     address_rrs = {str(ipaddress.ip_address(rr["rdata"])) for rr in items(forward) if rr["rrType"] in ("A", "AAAA")}
@@ -484,7 +517,7 @@ def plan_host(edns, host: Host) -> list[Change] | None:
             records = []
             existing = {}
             for rr in items(rrset):
-                if netbox_txt(rr):
+                if netbox_txt(rr) or rr["rrType"] == "CNAME":
                     continue
                 if rr["rrType"] in ("A", "AAAA"):
                     existing[str(ipaddress.ip_address(rr["rdata"]))] = rr
@@ -504,9 +537,10 @@ def plan_host(edns, host: Host) -> list[Change] | None:
         action = "CREATE" if current is None and forward is None else "UPDATE"
         changes.append(Change(f"{action} host {host.target}: {', '.join(sorted(host.addresses))}", update_host))
 
-    for address in sorted(host.addresses):
-        if change := plan_ptr(edns, address, host):
-            changes.append(change)
+    if not host.forward_only:
+        for address in sorted(host.addresses):
+            if change := plan_ptr(edns, address, host):
+                changes.append(change)
     return changes
 
 

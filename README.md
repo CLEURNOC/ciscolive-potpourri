@@ -30,6 +30,9 @@ when their addresses are covered by a configured reverse zone. PTR targets are
 matched case-insensitively.
 
 List every alias that should remain in NetBox, even if it points to a current or
-protected host. Clearing `v6_based_on_v4` removes the generated AAAA record and its
+protected host. Use the IP address's **DNS Name** to publish that address directly
+as an A or AAAA record; use the `CNAMEs` custom field for aliases. An additional
+forward name does not replace the primary PTR target.
+Clearing `v6_based_on_v4` removes the generated AAAA record and its
 PTR on the next sync and cleanup; an explicitly assigned IPv6 address still takes
 precedence. Addresses outside the configured reverse zones get no PTR from sync.

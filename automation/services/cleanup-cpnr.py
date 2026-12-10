@@ -139,7 +139,11 @@ def reconcile(args, pnb, edns, tenants, domain) -> int:
     zones = reverse_zones()
     protected = {forward_owner(rrset, domain) for rrset in forward if protected_host(rrset) or protected_name(rrset.name, domain)}
     desired_ptrs = {
-        location: host.target for host in hosts.values() for address in host.addresses if (location := ptr_location(address, zones))
+        location: host.target
+        for host in hosts.values()
+        if not host.forward_only
+        for address in host.addresses
+        if (location := ptr_location(address, zones))
     }
 
     def check_forward(client, rrset):
