@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 DDNS_HARDWARE_ID = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2})+|[0-9:]+", re.IGNORECASE)
 RecordT = TypeVar("RecordT")
+CPNR_WORKERS = 10
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,11 @@ def run(description, reconcile, *, sync=False) -> int:
 
 def canonical_name(name: str) -> str:
     return name.strip().lower().rstrip(".") + "."
+
+
+def canonical_cname_target(name: str, zone: str) -> str:
+    name = name.strip()
+    return canonical_name(f"{name}.{zone}" if name and "." not in name else name)
 
 
 def get_primary_dns_name(ip: IpAddresses) -> str:
@@ -384,6 +390,14 @@ def make_rr(kind: str, value: str, ttl: int | None = None) -> dict:
     return rr
 
 
+def ttl_matches(value: object, desired: int | None) -> bool:
+    if desired is None:
+        return True
+    if isinstance(value, str) and value.strip().isascii() and value.strip().isdecimal():
+        return int(value) == desired
+    return type(value) is int and value == desired
+
+
 def add_rrset(edns, name, zone, *records):
     return edns.rrset.add(name=name, zoneOrigin=zone, rrList={"CCMRRItem": list(records)})
 
@@ -409,7 +423,7 @@ def plan_ptr(edns, address: str, host: Host) -> Change | None:
             logger.warning("⛔️ Keeping reverse CNAME for %s; cannot add PTR to %s", address, host.target)
             return None
         return Change(f"CREATE PTR {name}.{zone} -> {host.target}", lambda: save_rrset(rrset, [*items(rrset), value]))
-    if host.ttl is not None and any(rr.get("ttl") != host.ttl for rr in owned):
+    if any(not ttl_matches(rr.get("ttl"), host.ttl) for rr in owned):
         return Change(
             f"UPDATE PTR TTL {name}.{zone}",
             lambda: save_rrset(rrset, [dict(rr, ttl=host.ttl) if rr in owned else rr for rr in items(rrset)]),
@@ -480,7 +494,8 @@ def plan_host(edns, host: Host) -> list[Change] | None:
         return None
     if any(rr["rrType"] == "CNAME" for rr in items(forward)):
         if not host.legacy_alias_target or not all(
-            rr["rrType"] == "CNAME" and canonical_name(rr["rdata"]) == host.legacy_alias_target for rr in items(forward)
+            rr["rrType"] == "CNAME" and canonical_cname_target(rr["rdata"], host.domain) == host.legacy_alias_target
+            for rr in items(forward)
         ):
             logger.warning("⛔️ Keeping existing CNAME at %s; run cleanup before retrying sync", host.target)
             return None
@@ -490,8 +505,8 @@ def plan_host(edns, host: Host) -> list[Change] | None:
     new_txt = get_txt_record(host)
     old_txts = [rr for rr in items(forward) if netbox_txt(rr)]
     old_txt = old_txts[0] if old_txts else None
-    ttl_drift = host.ttl is not None and any(
-        rr.get("ttl") != host.ttl for rr in items(forward) if rr["rrType"] in ("A", "AAAA") or netbox_txt(rr)
+    ttl_drift = any(
+        not ttl_matches(rr.get("ttl"), host.ttl) for rr in items(forward) if rr["rrType"] in ("A", "AAAA") or netbox_txt(rr)
     )
     changes = []
     if (
@@ -555,11 +570,16 @@ def plan_alias(edns, alias: Alias) -> list[Change]:
         return []
 
     records = items(current)
-    target_changed = len(records) != 1 or canonical_name(records[0]["rdata"]) != host.target
+
+    def target_matches(record: dict) -> bool:
+        return record["rrType"] == "CNAME" and canonical_cname_target(record["rdata"], alias.domain) == host.target
+
+    target_changed = len(records) != 1 or not target_matches(records[0])
     if current is not None and alias.domain != host.domain and target_changed:
         logger.warning("⛔️ Keeping conflicting CNAME outside the managed forward zone: %s", alias.owner)
         return []
-    if not target_changed and (host.ttl is None or records[0].get("ttl") == host.ttl):
+    ttl_changed = bool(records) and not ttl_matches(records[0].get("ttl"), host.ttl)
+    if not target_changed and not ttl_changed:
         return []
 
     def update_alias():
@@ -569,8 +589,22 @@ def plan_alias(edns, alias: Alias) -> list[Change]:
             add_rrset(edns, alias.name, alias.domain, record)
         else:
             save_rrset(current, [record])
+            saved = items(edns.rrset.get(alias.name, zoneOrigin=alias.domain))
+            if len(saved) != 1 or not target_matches(saved[0]) or not ttl_matches(saved[0].get("ttl"), host.ttl):
+                actual = [(rr["rrType"], rr["rdata"], rr.get("ttl")) for rr in saved]
+                raise RuntimeError(
+                    f"CPNR did not persist CNAME {alias.owner}: expected target {host.target}, TTL {host.ttl!r}; read back {actual!r}"
+                )
 
-    return [Change(f"{'CREATE' if current is None else 'UPDATE'} CNAME {alias.owner} -> {host.target}", update_alias)]
+    name = f"{'CREATE' if current is None else 'UPDATE'} CNAME {alias.owner} -> {host.target}"
+    if current is not None:
+        details = []
+        if target_changed:
+            details.append(f"previous targets: {', '.join(rr['rdata'] for rr in records) or '(none)'}")
+        if ttl_changed:
+            details.append(f"TTL: {records[0].get('ttl')!r} -> {host.ttl}")
+        name += f" ({'; '.join(details)})"
+    return [Change(name, update_alias)]
 
 
 def plan_changes(
@@ -589,7 +623,7 @@ def plan_changes(
         elif changes is None and skipped is not None:
             skipped.put(record)
 
-    if not launch_parallel_task(collect, "plan DNS changes", records, "name", 20, True):
+    if not launch_parallel_task(collect, "plan DNS changes", records, "name", CPNR_WORKERS, True):
         raise RuntimeError("Could not build a complete DNS change plan")
     return sorted(drain(results), key=lambda changes: changes[0].name)
 
@@ -617,7 +651,7 @@ def apply_changes(args, edns, *phases) -> int:
     for phase in phases:
         if not phase:
             continue
-        if not launch_parallel_task(apply, "apply DNS changes", phase, None, 20, True):
+        if not launch_parallel_task(apply, "apply DNS changes", phase, None, CPNR_WORKERS, True):
             logger.error("⛔️ DNS changes may have been partially applied; remaining phases were not started")
             return 1
         modified = True

@@ -33,6 +33,7 @@ from netbox2cpnr import (
     Change,
     Host,
     apply_changes,
+    canonical_cname_target,
     canonical_name,
     desired_records,
     forward_owner,
@@ -50,9 +51,11 @@ from netbox2cpnr import (
 )
 
 
-def record_key(rr: dict) -> tuple[str, str, str]:
+def record_key(rr: dict, zone: str) -> tuple[str, str, str]:
     kind, data = rr["rrType"], rr["rdata"]
-    if kind in ("CNAME", "PTR"):
+    if kind == "CNAME":
+        data = canonical_cname_target(data, zone)
+    elif kind == "PTR":
         data = canonical_name(data)
     elif kind in ("A", "AAAA"):
         data = str(ipaddress.ip_address(data))
@@ -72,7 +75,7 @@ def plan_removals(
     if not removals:
         return []
     owner = zone if name == "@" else f"{name}.{zone}"
-    planned_keys = {record_key(rr) for rr in removals}
+    planned_keys = {record_key(rr, zone) for rr in removals}
     detail = ", ".join(f"{rr['rrType']} {rr['rdata']}" for rr in removals)
 
     def remove() -> bool:
@@ -81,7 +84,7 @@ def plan_removals(
             return False
         live_records = items(live)
         remaining = [
-            rr for rr in live_records if record_key(rr) not in planned_keys or (preserve_record and preserve_record(rr))
+            rr for rr in live_records if record_key(rr, zone) not in planned_keys or (preserve_record and preserve_record(rr))
         ]
         if len(remaining) == len(live_records):
             return False
@@ -106,7 +109,7 @@ def plan_forward(edns, rrset: Record, domain: str, hosts: dict[str, Host], alias
             case "A" | "AAAA":
                 return host is not None and str(ipaddress.ip_address(rr["rdata"])) in host.addresses
             case "CNAME":
-                return alias is not None and canonical_name(rr["rdata"]) == alias.host.target
+                return alias is not None and canonical_cname_target(rr["rdata"], domain) == alias.host.target
             case _:
                 return host is not None or not netbox_txt(rr)
 
