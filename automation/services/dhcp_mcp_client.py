@@ -571,7 +571,7 @@ Key Instructions:
                         tid = tool.id
                         route = bot_state.tool_routes.get(func)
                         if route:
-                            if func in tool_meta and "auth_list" in tool_meta[func]:
+                            if func in tool_meta and tool_meta[func] and "auth_list" in tool_meta[func]:
                                 allowed = {str(e).lower() for e in tool_meta[func]["auth_list"]}
                                 if person["from_email"].lower() not in allowed:
                                     messages.append(
