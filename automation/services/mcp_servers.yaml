@@ -7,3 +7,7 @@ mcpServers:
     url: "https://${VMBOT_MCP_HOST}/mcp"
     transport: streamable-http
     auth: "${VMBOT_MCP_TOKEN}"
+  tool:
+    url: "https://${TOOL_MCP_HOST}/mcp"
+    transport: streamable-http
+    auth: "${TOOL_MCP_TOKEN}"

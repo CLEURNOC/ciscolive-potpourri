@@ -2104,7 +2104,7 @@ async def get_alerts_for_device(device_name: Hostname) -> List[AlertResponse]:
     """
     Fetch active, acknowledged, worse, better, and changed LibreNMS alerts for a single device.
 
-    Use when investigating device health, connectivity issues, or any user-reported problem on a specific network device. Returns alert severity, message, and per-instance details. Pass the hostname (not an IP address); chain acknowledge_librenms_alert on the returned alert IDs to acknowledge them.
+    Use when investigating device health, connectivity issues, or any user-reported problem on a specific network device. Returns alert severity, message, and per-instance details. Pass the hostname (not an IP address).
 
     Required: device_name (short hostname, not IP or FQDN)
 
@@ -2129,7 +2129,7 @@ async def get_all_active_alerts() -> List[AlertResponse]:
     """
     Fetch every active, acknowledged, worse, better, and changed LibreNMS alert across the entire network.
 
-    Use to get a comprehensive view of all current issues monitored by LibreNMS. Returns device name, severity, message, and per-instance details. Takes no arguments — do not pass any. Chain acknowledge_librenms_alert on returned IDs to acknowledge them.
+    Use to get a comprehensive view of all current issues monitored by LibreNMS. Returns device name, severity, message, and per-instance details. Takes no arguments.
 
     Examples:
     - "What's broken on the network?"
@@ -2153,7 +2153,7 @@ async def acknowledge_librenms_alert(alert_id: int, note: str | None = None, unt
     """
     Acknowledge an open LibreNMS alert so it stops paging the NOC.
 
-    Use after get_alerts_for_device or get_all_active_alerts has identified an alert the user wants to silence. Set until_cleared=True to suppress re-notification until the underlying condition resolves; provide a note to record context for other operators.
+    Use only when the operator explicitly requests acknowledgment of the identified alert. Set until_cleared=True to suppress re-notification until the underlying condition resolves; provide a note to record context for other operators.
 
     Required: alert_id (numeric LibreNMS alert ID)
     Optional: note (free-text comment), until_cleared (default False)

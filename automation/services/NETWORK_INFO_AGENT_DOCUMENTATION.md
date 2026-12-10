@@ -488,14 +488,11 @@ Bot: [Automatically uses aa:bb:cc:dd:ee:ff from previous response]
 
 ## System Prompt
 
-The agent operates under a comprehensive system prompt that:
+The system prompt directs the agent to select from available tools by capability, follow their advertised schemas, and gather only the read-only evidence needed for diagnosis. Network answers cite their sources, distinguish facts from uncertainty, and avoid Markdown tables in Webex.
 
-- Restricts tool usage to explicitly available tools
-- Enforces tool chaining for complete answers
-- Requires Webex-compatible markdown (no tables)
-- Mandates attribution of data sources
-- Addresses users by name
-- Uses emojis for visual clarity
+Network writes require an explicit operator request. For consequential changes, such as deleting a DHCP reservation or changing a switch port, the prompt requires a preview and confirmation through an application approval flow. Without that flow, the agent is instructed to show the plan but not execute it. The agent should verify any executed change with a read-only check when possible. VM requests retain their separate request and approver workflow.
+
+The prompt is not an enforcement mechanism. Before exposing switch-port writes, the application must enforce approval for the exact operation at dispatch, and the MCP server must authorize the operator for the target.
 
 ## Security Features
 
