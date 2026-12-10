@@ -2,6 +2,19 @@
 
 This is a collection of tools and scripts used to automate the Data Center and overall network monitoring of Cisco Live Europe.
 
+## DNS health checks
+
+Run [dns-tester.py](automation/services/dns-tester.py) every minute from cron using
+the absolute path to the Python 3.12 interpreter with `dnspython` and the existing
+CLEU and Sparker modules available. It probes up to 12 DNS servers concurrently,
+with a three-second lifetime per query. Regular and public DNS servers are checked
+for A and AAAA records; DNS64 servers are checked for AAAA records only.
+
+Run under the same account on each invocation: the script stores results in
+`~/dns_cache.dat` and skips overlapping runs using `~/dns_cache.lock`. It posts
+Webex alerts only when a previously observed check changes status, not on the
+first observation.
+
 ## NetBox → CPNR DNS
 
 Run [netbox2cpnr.py](automation/services/netbox2cpnr.py) to create or update DNS records,
