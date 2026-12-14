@@ -52,7 +52,7 @@ from pydantic import ValidationError
 from sparker import MessageType, Sparker  # type: ignore
 
 NEW_MSG_PLACEHOLDER = "Let **ChatNOC** work on that for you..."
-THREAD_MSG_PLACEHOLDER = "Thinkin' about it..."
+# THREAD_MSG_PLACEHOLDER = "Thinkin' about it..."
 
 BOT_NAME = os.getenv("DHCP_BOT_NAME", "DHCP Agent")
 MCP_ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -104,9 +104,7 @@ def _load_mcp_config(path: str, environment: Optional[Mapping[str, str]] = None)
             raise ValueError(f"MCP server name {name!r} must use only letters, digits, '_' or '-'")
         if type(server_config) not in (RemoteMCPServer, StdioMCPServer):
             raise ValueError(f"MCP server {name!r} uses unsupported FastMCP-specific transformations")
-        if isinstance(server_config, StdioMCPServer) and any(
-            not isinstance(value, str) for value in server_config.env.values()
-        ):
+        if isinstance(server_config, StdioMCPServer) and any(not isinstance(value, str) for value in server_config.env.values()):
             raise ValueError(f"Environment values for stdio MCP server {name!r} must be strings")
 
     return config
@@ -735,11 +733,7 @@ class WebhookHandler(object):
                     if tmsg["id"] == this_mid:
                         continue
                     # Skip messages without text or with placeholder text
-                    if (
-                        "text" not in tmsg
-                        or strip_markdown(THREAD_MSG_PLACEHOLDER) in tmsg["text"]
-                        or strip_markdown(NEW_MSG_PLACEHOLDER) in tmsg["text"]
-                    ):
+                    if "text" not in tmsg or strip_markdown(NEW_MSG_PLACEHOLDER) in tmsg["text"]:
                         continue
                     role = "assistant" if tmsg["personEmail"] == bot_state.config.bot_email else "user"
                     messages.insert(0, {"role": role, "content": tmsg["text"]})
@@ -823,9 +817,7 @@ async def receive_callback(request: Request, background_tasks: BackgroundTasks) 
         person["from_email"] = sender
         person["username"] = re.sub(r"@.+$", "", person["from_email"])
 
-    if current_parent:
-        await bot_state.spark.post_to_spark_async(C.WEBEX_TEAM, bot_state.config.spark_room, THREAD_MSG_PLACEHOLDER, parent=current_parent)
-    else:
+    if not current_parent:
         await bot_state.spark.post_to_spark_async(
             C.WEBEX_TEAM, bot_state.config.spark_room, f"Hey, {person['nickName']}!  {NEW_MSG_PLACEHOLDER}", parent=this_mid
         )
