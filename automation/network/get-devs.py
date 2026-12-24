@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 #
-# Copyright (c) 2017-2025  Joe Clarke <jclarke@cisco.com>
+# Copyright (c) 2017-2026  Joe Clarke <jclarke@cisco.com>
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -361,57 +361,58 @@ class DeviceMonitor:
 
         return device
 
-    def _resolve_device(self, hostname: str) -> tuple[dict[str, str] | None, str | None]:
+    def _resolve_device(self, hostname: str) -> dict[str, str] | None:
         """Resolve device hostname to IP addresses.
 
         Args:
             hostname: Hostname to resolve
 
         Returns:
-            Tuple of (device record with IP addresses, error message if resolution failed)
+            Device record with IP addresses, or None if hostname resolution failed.
         """
+
         try:
             ipv4 = socket.gethostbyname(hostname)
             addr_info = socket.getaddrinfo(hostname, 0)
+        except socket.gaierror as e:
+            logger.warning("Failed to resolve %s: %s", hostname, e)
+            return None
 
-            device_rec = {
-                "Hostname": hostname,
-                "IPAddress": ipv4,
-                "Reachable": True,
-            }
+        device_rec = {
+            "Hostname": hostname,
+            "IPAddress": ipv4,
+            "Reachable": True,
+        }
 
-            # Extract IPv6 addresses if available
-            if v6_addrs := [addr for addr in addr_info if addr[0] == socket.AF_INET6]:
-                device_rec["IPv6Address"] = v6_addrs[0][4][0]
-                device_rec["Reachable_v6"] = True
+        # Extract IPv6 addresses if available
+        if v6_addrs := [addr for addr in addr_info if addr[0] == socket.AF_INET6]:
+            device_rec["IPv6Address"] = v6_addrs[0][4][0]
+            device_rec["Reachable_v6"] = True
 
-            return (device_rec, None)
+        return device_rec
 
-        except Exception as e:
-            error_msg = f"Failed to resolve {hostname}: {e}"
-            logger.error(error_msg)
-            return (None, error_msg)
-
-    def get_devices(self, pool: PoolType) -> tuple[list[DeviceDict], list[str]]:
-        """Get all devices and check their reachability.
+    def get_devices(self, pool: PoolType) -> tuple[list[DeviceDict], list[str], set[str]]:
+        """Check reachability for devices whose hostnames resolve.
 
         Args:
             pool: Multiprocessing Pool for parallel pinging
 
         Returns:
-            Tuple of (devices with reachability status, list of error messages)
+            Tuple of (devices with reachability status, ping result errors, unresolved hostnames)
         """
+
         devices: list[DeviceDict] = []
         device_records: list[dict[str, str]] = []
         errors: list[str] = []
+        unresolved_hostnames: set[str] = set()
 
         # Resolve all additional devices
         for hostname in self.additional_devices:
-            device_rec, error = self._resolve_device(hostname)
-            if device_rec:
+            if device_rec := self._resolve_device(hostname):
                 device_records.append(device_rec)
-            elif error:
-                errors.append(error)
+            else:
+                unresolved_hostnames.add(hostname)
+        unresolved_hostnames.difference_update(record["Hostname"] for record in device_records)
 
         # Ping all devices in parallel
         if device_records:
@@ -426,7 +427,7 @@ class DeviceMonitor:
                     logger.error(error_msg)
                     errors.append(error_msg)
 
-        return (devices, errors)
+        return (devices, errors, unresolved_hostnames)
 
 
 def load_cache(cache_file: Path) -> list[DeviceDict]:
@@ -563,7 +564,7 @@ def main() -> None:
     # Monitor devices
     try:
         with Pool(20) as pool:
-            devices, errors = monitor.get_devices(pool)
+            devices, errors, unresolved_hostnames = monitor.get_devices(pool)
 
         # Send all alerts from main process
         alert_count = 0
@@ -599,6 +600,9 @@ def main() -> None:
             device_copy = device.copy()
             device_copy.pop("alerts", None)
             devices_to_cache.append(device_copy)
+
+        # A DNS miss is not a reachability observation; keep the last known state.
+        devices_to_cache.extend(device for device in prev_devices if device["name"] in unresolved_hostnames)
 
         # Save results atomically
         save_cache_atomic(config.cache_file, devices_to_cache)
