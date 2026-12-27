@@ -61,6 +61,20 @@ sum(increase(netflow_internet_octets_total{exporter=~"core[12]-ftd",ip_version="
 
 These totals reflect teardowns observed during the selected range. A connection that closes after the event ends contributes its bytes after the cutoff. One that started before the event and closes during it can contribute bytes from before the start.
 
+### NAT64 and native IPv4
+
+For the IPv4-facing side of NAT64, the NSEL template identifies an IPv6 family on one side of the firewall and an IPv4 family on the other. The exporter counts both request and reply octets on the monitored IPv4 side as `translation="nat64"`. IPv4 on both sides is `translation="native"`, including IPv4-to-IPv4 NAT. When the WAN side is known to be IPv4 and the other side is ambiguous, the exporter uses `translation="unknown"`. [Cisco NSEL address fields](https://www.cisco.com/c/en/us/td/docs/security/asa/special/netflow/asa_netflow.html)
+
+Use this instant Stat query to show event volume across both firewalls and both directions, grouped by translation. For separate Stat panels, add `translation="nat64"` or `translation="native"` to the selector and use plain `sum`.
+
+```promql
+sum by (translation) (
+  increase(netflow_internet_ipv4_octets_total{exporter=~"core[12]-ftd"}[$__range])
+)
+```
+
+These series start collecting when you deploy the updated exporter. The original IPv4 volume series includes both native IPv4 and the IPv4 side of NAT64.
+
 ### Throughput and protocol share
 
 Set the time-series unit to bits/sec and the legend to `{{ip_version}} {{direction}}` for this query. A wider rate window smooths teardown bursts.

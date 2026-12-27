@@ -40,6 +40,7 @@ def account(template, body, count, outside, octets, records):
     translated = address_family(template, TRANSLATED_DESTINATION)
     has_translated = any(field in template.fields
                          for field, _ in TRANSLATED_DESTINATION.values())
+    egress_version = translated if has_translated else destination
     has_interfaces = all(has_field(template, field, (2, 4))
                          for field in (SOURCE_INTERFACE, DESTINATION_INTERFACE))
     has_octets = all(has_field(template, field, (4, 8))
@@ -62,14 +63,17 @@ def account(template, body, count, outside, octets, records):
 
         forward = template.read(record, FORWARD_OCTETS)
         reverse = template.read(record, REVERSE_OCTETS)
-        if ingress:
-            octets[source, "in"] += forward
-            octets[source, "out"] += reverse
-        outside_version = translated if has_translated else destination
-        if egress and outside_version:
-            octets[outside_version, "out"] += forward
-            octets[outside_version, "in"] += reverse
-        records["unsupported" if egress and not outside_version else "counted"] += 1
+        crossings = (
+            (ingress, source, egress_version, forward, reverse),
+            (egress, egress_version, source, reverse, forward),
+        )
+        for is_outside, version, other_version, inbound, outbound in crossings:
+            if not is_outside or not version:
+                continue
+            translation = {4: "native", 6: "nat64", None: "unknown"}[other_version]
+            octets[version, "in", translation] += inbound
+            octets[version, "out", translation] += outbound
+        records["unsupported" if egress and not egress_version else "counted"] += 1
 
 
 class Collector:
@@ -80,6 +84,10 @@ class Collector:
         self.octets = Counter({(name, version, direction): 0
                                for name, _ in exporters.values()
                                for version in (4, 6) for direction in ("in", "out")})
+        self.ipv4_octets = Counter({(name, direction, translation): 0
+                                    for name, _ in exporters.values()
+                                    for direction in ("in", "out")
+                                    for translation in ("native", "nat64", "unknown")})
         self.datagrams = Counter(dict.fromkeys(
             ("decoded", "malformed", "unconfigured_sender"), 0))
         self.records = Counter({(name, result): 0 for name, _ in exporters.values()
@@ -112,7 +120,10 @@ class Collector:
             self.missing[name] += missing
             self.template_updates[name] += template_updates
             self.last_datagram[name] = time()
-            self.octets.update({(name, *key): value for key, value in octets.items()})
+            for (version, direction, translation), value in octets.items():
+                self.octets[name, version, direction] += value
+                if version == 4:
+                    self.ipv4_octets[name, direction, translation] += value
             self.records.update({(name, key): value for key, value in records.items()})
 
     def collect(self):
@@ -121,6 +132,9 @@ class Collector:
                 (CounterMetricFamily, "netflow_internet_octets_total",
                  "NSEL teardown octets across monitored interfaces.",
                  ("exporter", "ip_version", "direction"), self.octets.copy()),
+                (CounterMetricFamily, "netflow_internet_ipv4_octets_total",
+                 "NSEL teardown IPv4 octets across monitored interfaces by translation.",
+                 ("exporter", "direction", "translation"), self.ipv4_octets.copy()),
                 (CounterMetricFamily, "netflow_datagrams_total", "UDP datagrams by decode result.",
                  ("result",), self.datagrams.copy()),
                 (CounterMetricFamily, "netflow_records_total", "Flow records by accounting result.",

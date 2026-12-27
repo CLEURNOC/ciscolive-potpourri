@@ -8,7 +8,8 @@ from time import monotonic, time
 
 from .netflow import Template
 
-COUNTERS = ("octets", "datagrams", "records", "missing", "template_updates", "last_datagram")
+COUNTERS = ("octets", "ipv4_octets", "datagrams", "records", "missing",
+            "template_updates", "last_datagram")
 
 
 def exporter_config(collector):
@@ -30,7 +31,7 @@ def restore(path, collector):
     elapsed = time() - state["saved_at"]
     for name in COUNTERS:
         counter = getattr(collector, name)
-        for key, value in state["counters"][name]:
+        for key, value in state["counters"].get(name, ()):
             key = tuple(key) if isinstance(key, list) else key
             if key in counter:
                 counter[key] = value
