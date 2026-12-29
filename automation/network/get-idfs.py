@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 #
-# Copyright (c) 2017-2025  Joe Clarke <jclarke@cisco.com>
+# Copyright (c) 2017-2026  Joe Clarke <jclarke@cisco.com>
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -111,10 +111,10 @@ def get_idf_devices() -> tuple[list[str], list[str]]:
         return (idf_list, idf_full_names)
 
     except requests.RequestException as e:
-        logger.error(f"Failed to retrieve devices from Tool API: {e}")
+        logger.exception(f"Failed to retrieve devices from Tool API: {e}")
         raise
     except (KeyError, ValueError) as e:
-        logger.error(f"Failed to parse device data: {e}")
+        logger.exception(f"Failed to parse device data: {e}")
         raise
 
 
@@ -155,7 +155,7 @@ def save_devices_atomic(output_file: Path, devices: list[str]) -> None:
         logger.info(f"Successfully saved {len(devices)} devices to {output_file}")
 
     except Exception as e:
-        logger.error(f"Failed to save devices to {output_file}: {e}")
+        logger.exception(f"Failed to save devices to {output_file}: {e}")
         # Clean up temp file if it exists
         if temp_file.exists():
             temp_file.unlink()
@@ -197,7 +197,7 @@ def save_rancid_format_atomic(output_file: Path, devices: list[str]) -> None:
         logger.info(f"Successfully saved {len(devices)} devices to {output_file} in Rancid format")
 
     except Exception as e:
-        logger.error(f"Failed to save Rancid format to {output_file}: {e}")
+        logger.exception(f"Failed to save Rancid format to {output_file}: {e}")
         # Clean up temp file if it exists
         if temp_file.exists():
             temp_file.unlink()
@@ -266,7 +266,7 @@ def send_change_notification(
         )
         logger.info(f"Sent change notification to {NOTIFICATION_EMAIL}")
     except Exception as e:
-        logger.error(f"Failed to send Webex notification: {e}")
+        logger.exception(f"Failed to send Webex notification: {e}")
 
 
 def main() -> None:
